@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import {V2_PREFIX,unwrapProject} from "./research-v2-client.mjs";
 import {readMaterialText} from "./research-materials.mjs";
+import {recordStartedRun} from "./research-run-start.mjs";
 import {explicitProblemEdit} from "../public/problem-edit-intent.js";
 
 export class ResearchV2Bridge {
@@ -39,7 +40,7 @@ export class ResearchV2Bridge {
     await this.importMaterials(conversation,project.id);
     const options=conversation.researchStartOptions||{durationSeconds,reviewMode,maxPartners,autoDeliver};
     const result=await this.client.request(V2_PREFIX+"/projects/"+encodeURIComponent(project.id)+"/runs",{method:"POST",idempotencyKey:conversation.researchStartKey+"-run",body:{start_authorized:true,duration_seconds:options.durationSeconds,mode:options.reviewMode==="automatic"?"delegated":"collaborative",limits:{enforcement:"best_effort",max_partners:options.maxPartners??5},wait_policy:"critical_only",...(options.model?{model:options.model}:{}),...(options.reasoning_effort?{reasoning_effort:options.reasoning_effort}:{})}});
-    await this.store.updateConversation(conversationId,row=>{row.researchRunId=result.run?.id||result.id||null;row.status="running";});
+    await recordStartedRun({store:this.store,run:result.run||result,conversationIds:[conversationId],status:"running"});
     await this.onRunStarted?.(project.id,result.run||result,options);
     return {ok:true,contract:"mathcat-research/v2",projectId:project.id,run:result.run||result};
   }

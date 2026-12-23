@@ -714,6 +714,7 @@ async fn start_run(
             "verification",
             "model",
             "reasoning_effort",
+            "expected_versions",
         ],
     )?;
     let result = state.service.start_run(&p, input, &key).await?;

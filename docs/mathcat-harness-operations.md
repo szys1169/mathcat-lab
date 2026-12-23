@@ -1,6 +1,6 @@
 # MathCat 外层 harness 操作与验收
 
-适用于 Task 1—7 的兼容版本。以下模型链路使用 fake backend 验收，不代表已完成真实模型质量评测；自然语言独立审核不等于形式化证明。
+以下模型链路使用 fake backend 验收，不代表已完成真实模型质量评测；自然语言独立审核不等于形式化证明。
 
 ## 运行和数据
 
@@ -57,7 +57,7 @@ cargo test --workspace
 cargo build --release
 ```
 
-在仓库根执行 `node --test capabilities/mathcat-research/scripts/research-tools.test.mjs` 验证角色工具权限。在 `math-lab-platfrom` 执行 `node --test test/assistant-*.test.mjs test/project-memory.test.mjs` 验证助手和记忆功能。
+在仓库根执行 `node --test capabilities/mathcat-research/scripts/research-tools.test.mjs` 验证角色工具权限。在 `math-lab-platfrom` 执行 `node --test test/assistant-*.test.mjs` 验证科研助手功能。
 
 先构建 release，再在根目录执行 `node tests/update-http-smoke.mjs`。测试使用临时回环服务、隔离数据库和模拟模型，检查 Rust 与 Node 之间的传输、鉴权和启动流程。不会安装更新或调用真实模型。结果写入 `tests/results/update-http-*/receipt.json`。
 

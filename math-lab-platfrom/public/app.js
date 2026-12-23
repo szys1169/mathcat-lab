@@ -1,4 +1,5 @@
 import {mountProductUpdate} from "./product-update.js";
+import {mountAssistantPanel} from "./assistant-panel.js";
 import {WhiteboardClient} from './whiteboard-client.js';
 import {chooseResearchStart} from './research-start.js';
 import {normalizeLocalPath,workspaceFileUrl,workspaceRevealUrl,prepareMessageLinks} from './workspace-links.js';
@@ -27,6 +28,8 @@ state.capabilityId=savedWorkspace.capabilityId||'';state.capabilityNeedsChoice=B
 state.expanded=new Set(savedWorkspace.expanded||[]);
 const $ = (id) => document.getElementById(id);
 mountProductUpdate({button:$("updateButton"),dialog:$("updateDialog")});
+const assistantPanel = mountAssistantPanel({root:$("researchAssistant"),toggle:$("assistantToggle"),
+  openConversation:async id=>{await reloadLists();await selectConversation(id);}});
 const sidebarNavigation=bindSidebarNavigation({sidebar:$("conversationSidebar"),main:document.querySelector("main"),trigger:$("sidebarToggle"),closeButton:$("sidebarClose"),backdrop:$("sidebarBackdrop")});
 const classicResearch = new ClassicResearchClient({chooseStart:chooseStartWithModel});
 const whiteboardClient = new WhiteboardClient(classicResearch);
@@ -241,8 +244,23 @@ function renderWorkspaceTree() {
   tree.querySelectorAll("[data-new-chat]").forEach((button) => button.onclick = async (event) => { event.stopPropagation(); await createChat(button.dataset.newChat); });
   tree.querySelectorAll("[data-new-projectless]").forEach((button) => button.onclick = async (event) => { event.stopPropagation(); await createChat(null); });
   tree.querySelectorAll("[data-delete-workspace]").forEach((button) => button.onclick = async (event) => { event.stopPropagation(); try{ const workspace = state.workspaces.find((item) => item.id === button.dataset.deleteWorkspace); const count = state.conversations.filter((item) => item.workspaceId === workspace.id).length; if (!confirm(`确认从平台移除工作区“${workspace.name}”吗？\n\n将删除平台中的工作区条目和 ${count} 条对话记录。磁盘上的原始文件、论文和任务成果不会被删除。\n\n是否继续？`)) return; await api(`/api/workspaces/${workspace.id}`, { method: "DELETE" }); if (state.workspaceId === workspace.id) { clearTimeout(state.poll); state.conversationLoadId += 1; state.workspaceId = null; state.conversationId = null; state.currentBoard = null; setResearchView("chat"); } state.expanded.delete(workspace.id); await reloadLists(); }catch(error){alert("无法移除工作区："+error.message);} });
-  tree.querySelectorAll("[data-conversation]").forEach((button) => button.onclick = async (event) => { if (event.target.closest("[data-delete-conversation]")) return; sidebarNavigation.close(); clearTimeout(state.poll); state.conversationLoadId += 1; const selectedId=button.dataset.conversation; persistWorkspace(); state.conversationId = selectedId; state.currentBoard = null; setResearchView("chat"); renderWorkspaceTree(); await renderConversation(); if(state.conversationId===selectedId&&state.currentBoard?.classicV2)setResearchView(workspaceMemory.view(selectedId).activeView||"board",{refresh:false});persistWorkspace(); });
+  tree.querySelectorAll("[data-conversation]").forEach((button) => button.onclick = async (event) => { if (!event.target.closest("[data-delete-conversation]")) await selectConversation(button.dataset.conversation); });
   tree.querySelectorAll("[data-delete-conversation]").forEach((button) => button.onclick = async (event) => { event.stopPropagation(); try{ const conversation = state.conversations.find((item) => item.id === button.dataset.deleteConversation); const hasRecords = Number(conversation.messageCount) > 0 || isClassicResearch(conversation); const deletePrompt=isClassicResearch(conversation)?"确认移除此研究对话的索引吗？项目、研究记录与成果文件仍保留；活动研究或独立解释未结束时不能删除。":"确认删除对话“"+conversation.title+"”？平台对话记录将删除，工作区文件和成果保留。"; if(hasRecords&&!confirm(deletePrompt))return; await api(`/api/conversations/${conversation.id}`, { method: "DELETE" }); if (state.conversationId === conversation.id) { clearTimeout(state.poll); state.conversationLoadId += 1; state.conversationId = null; state.currentBoard = null; setResearchView("chat"); } await reloadLists(); }catch(error){alert("无法删除对话："+error.message);} });
+}
+
+async function selectConversation(selectedId) {
+  sidebarNavigation.close(); clearTimeout(state.poll);
+  state.conversationLoadId += 1;
+  persistWorkspace();
+  state.conversationId = selectedId;
+  state.currentBoard = null;
+  const selected = state.conversations.find(row=>row.id===selectedId);
+  assistantPanel.setContext({workspaceId:selected?.workspaceId,conversationId:selectedId,projectId:selected?.researchProjectId||null});
+  setResearchView("chat");
+  renderWorkspaceTree();
+  await renderConversation();
+  if(state.conversationId===selectedId&&state.currentBoard?.classicV2)setResearchView(workspaceMemory.view(selectedId).activeView||"board",{refresh:false});
+  persistWorkspace();
 }
 
 function emptyBoardList(text) { return `<div class="board-empty-list">${esc(text)}</div>`; }
@@ -542,6 +560,7 @@ function setResearchView(requestedView,{refresh=true}={}) { const enabled=Boolea
 function updateResearchViewVisibility(enabled) { viewSwitch.classList.toggle("visible",enabled); if(!enabled&&state.activeView==="board")setResearchView("chat"); }
 
 function renderAll() {
+  assistantPanel.setContext({workspaceId:state.workspaceId,conversationId:state.conversationId,projectId:currentCodexProject()});
   syncPromptDraft();
   updateSettingsSummary();
   renderWorkspaceTree();
@@ -590,6 +609,7 @@ async function renderConversation() {
   if (state.activeView === "board") renderResearchBoard();
   if (graphDialog.open && graphUi.boardId === state.currentBoard?.id && graphUi.activityKey !== graphActivityKey(state.currentBoard)) renderGraphDialog();
   state.workspaceId = conversation.workspaceId;
+  assistantPanel.setContext({workspaceId:state.workspaceId,conversationId,projectId:currentCodexProject()});
   syncPromptDraft();
   if (conversation.workspaceId != null) state.expanded.add(conversation.workspaceId);
   $("title").textContent = conversation.title;

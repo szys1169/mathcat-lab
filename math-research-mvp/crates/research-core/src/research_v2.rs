@@ -324,6 +324,22 @@ impl V2Service {
                 "此2.1研究运行时目前只接通Codex CLI；不会把其他执行器静默替换为Codex",
             ));
         }
+        if !input["expected_versions"].is_null()
+            && input["expected_versions"]
+                .as_object()
+                .is_none_or(|expected| {
+                    expected.iter().any(|(field, revision)| {
+                        !matches!(
+                            field.as_str(),
+                            "problem_version"
+                                | "project_control_revision"
+                                | "model_selection_revision"
+                        ) || !revision.is_u64()
+                    })
+                })
+        {
+            return Err(err("INVALID_INPUT", "启动确认的期望版本无效。"));
+        }
         let mut limits = input.get("limits").cloned().unwrap_or_else(|| json!({}));
         if !limits.is_object() {
             return Err(err("INVALID_LIMITS", "limits 必须是对象"));
@@ -488,6 +504,19 @@ impl V2Service {
             if let Some(old)=array(state,"runs").iter().find(|run| run["idempotency_key"]==key) {
                 if old["request_hash"]!=input_hash {return Err(err("IDEMPOTENCY_CONFLICT","同一启动键对应不同请求"));}
                 return Ok(old.clone());
+            }
+            if let Some(expected)=input["expected_versions"].as_object() {
+                let control=project_control::control(state);
+                let selection=model_selection::selection(state);
+                for (field,current) in [
+                    ("problem_version",&state["problem_version"]),
+                    ("project_control_revision",&control["revision"]),
+                    ("model_selection_revision",&selection["revision"]),
+                ] {
+                    if expected.get(field).is_some_and(|value| value!=current) {
+                        return Err(err("REVISION_CONFLICT", "研究版本与启动确认不符，请刷新后重新确认。"));
+                    }
+                }
             }
             if state["project_control"]["state"] != "stopped" { project_control::ensure_open(state)?; }
             if array(state,"runs").iter().any(|run| run["state"]!="ended") {return Err(err("RUN_ACTIVE","该项目已有活动研究"));}
@@ -2688,6 +2717,22 @@ mod tests {
         .await
         .expect("fixture reached expected state")
     }
+    #[tokio::test]
+    async fn research_start_with_stale_confirmed_problem_version_fails_before_dispatch() {
+        let (_temp, service, backend, project) = setup(FakeMode::Block).await;
+        let deliberately_stale = json!({
+            "start_authorized":true,"expected_versions":{"problem_version":99}
+        });
+        let result = service
+            .start_run(&project, deliberately_stale, "stale-card")
+            .await;
+        service.shutdown().await.unwrap();
+        assert_eq!(result.unwrap_err().code, "REVISION_CONFLICT");
+        let state = service.store.read(&project).await.unwrap();
+        assert_eq!(state["runs"], json!([]));
+        assert_eq!(backend.calls.load(Ordering::SeqCst), 0);
+    }
+
     #[tokio::test]
     async fn continuous_session_uses_delta_and_shared_budget() {
         let (_temp, service, backend, project) = setup(FakeMode::Loop).await;

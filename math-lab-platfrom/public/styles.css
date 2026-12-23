@@ -28,3 +28,6 @@ html,body{width:100%;height:100%;overflow:hidden}.shell{height:100dvh;min-height
 
 
 .md-table-wrap{display:block;overflow-x:auto;margin:12px 0;white-space:normal}.md-table{display:table;width:100%;border-collapse:collapse;border:1px solid #cbd8d0}.md-table-row{display:table-row}.md-table-cell{display:table-cell;border:1px solid #cbd8d0;padding:8px 12px;line-height:1.6}.md-table-cell[role=columnheader]{font-weight:700;background:#edf3ef}.wb-session-output .wb-entry>div,.wb-discussion>div,.wb-cat-goal{white-space:pre-wrap}.wb-session-output .md-heading,.wb-discussion .md-heading{white-space:normal}.wb-reference{overflow-wrap:anywhere}
+
+:root{--assistant-border:#cad8cd;--assistant-surface:#f9fbf7;--assistant-ink:#233d31;--assistant-rule:#d6e0d6;--assistant-card:#fff;--assistant-card-line:#d7e2d8;--assistant-user:#e8f1e9;--assistant-shadow:#213b2c33}
+:root{--assistant-accent-line:#8fb4a7;--assistant-tint:#f1f7f3;--assistant-focus:#51968170;--assistant-dark:#17483c;--assistant-selected:#46866e;--assistant-muted:#586e64}

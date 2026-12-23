@@ -96,7 +96,11 @@ export class ProductUpdater{
     await fs.access(path.join(packageRoot,'math-research-mvp','target','release',this.platform==='win32'?'mathcat-v2.exe':'mathcat-v2'));
     await fs.writeFile(path.join(packageRoot,'update-data.json'),JSON.stringify(this.dataPaths));
     await fs.mkdir(path.join(packageRoot,'runtime'));await fs.copyFile(this.dataPaths.tokenFile,path.join(packageRoot,'runtime','api-token'));
-    try{await fs.copyFile(path.join(this.root,'math-lab-platfrom','.env.local'),path.join(packageRoot,'math-lab-platfrom','.env.local'));}catch(error){if(error.code!=='ENOENT')throw error;}
+    try{
+      const destinationEnv=path.join(packageRoot,'math-lab-platfrom','.env.local');
+      await fs.copyFile(path.join(this.root,'math-lab-platfrom','.env.local'),destinationEnv);
+      if(this.platform!=='win32')await fs.chmod(destinationEnv,0o600);
+    }catch(error){if(error.code!=='ENOENT')throw error;}
     await this.assertIdle();
     await fs.rename(packageRoot,destination);
     await this.set('restarting',{destination});

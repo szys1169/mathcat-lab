@@ -3,6 +3,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 export const appRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const assistantEnvironment = {};
 
 function loadEnv(file) {
   if (!fs.existsSync(file)) return;
@@ -14,11 +15,13 @@ function loadEnv(file) {
     const key = line.slice(0, i).trim();
     let value = line.slice(i + 1).trim();
     if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'"))) value = value.slice(1, -1);
-    if (process.env[key] == null) process.env[key] = value;
+    if (key.startsWith('ASSISTANT_')) assistantEnvironment[key] ??= value;
+    else if (process.env[key] == null) process.env[key] = value;
   }
 }
 
 loadEnv(path.join(appRoot, ".env.local"));
+export const assistantLocalEnv = Object.freeze(assistantEnvironment);
 
 function defaultCodexBin() {
   if (process.platform !== "win32" || !process.env.APPDATA) return "codex";
