@@ -10,6 +10,14 @@ const routePresentation = await fs.readFile(new URL("../public/route-presentatio
 const startScript = await fs.readFile(new URL("../../scripts/start-version.ps1", import.meta.url), "utf8");
 const server = await fs.readFile(new URL("../src/server.mjs", import.meta.url), "utf8");
 
+test("the research assistant is a labeled right sidebar with its own composer", () => {
+  assert.match(index, /aria-controls="researchAssistant"/);
+  assert.match(index, /<\/main><aside id="researchAssistant"[^>]*aria-labelledby="assistantHeading"/);
+  assert.match(index, /id="assistantForm"/);
+  assert.match(index, /id="assistantMessages"[^>]*role="log"/);
+  assert.match(app, /mountAssistantPanel/);
+});
+
 test("sidebar exposes a normal settings button and controls live in its dialog", () => {
   const sidebar = index.match(/<aside\b[^>]*class="sidebar"[^>]*>[\s\S]*?<\/aside>/)?.[0] || "";
   const settings = index.match(/<dialog id="settingsDialog"[\s\S]*?<\/dialog>/)?.[0] || "";
@@ -268,4 +276,15 @@ test("local startup launches and health-checks the MathCat backend", () => {
   assert.match(startScript, /platformHealth\.version/);
   assert.match(startScript, /127\.0\.0\.1:4335/);
   assert.match(startScript, /127\.0\.0\.1:8900/);
+});
+
+test("the assistant panel takes its colors from shared CSS variables", async () => {
+  const panelCss = await fs.readFile(new URL("../public/assistant-panel.css", import.meta.url), "utf8");
+  const styles = await fs.readFile(new URL("../public/styles.css", import.meta.url), "utf8");
+  assert.doesNotMatch(panelCss, /#[0-9a-f]{3,8}\b/i, "panel colors must come from variables, not hard-coded hex values");
+  for (const name of ["--assistant-border", "--assistant-surface", "--assistant-ink", "--assistant-rule",
+    "--assistant-card", "--assistant-card-line", "--assistant-user", "--assistant-shadow"]) {
+    assert.ok(styles.includes(name + ":"), name + " must be defined in styles.css");
+    assert.ok(panelCss.includes("var(" + name + ")"), name + " must be used in assistant-panel.css");
+  }
 });

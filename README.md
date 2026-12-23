@@ -10,6 +10,8 @@ MathCat Lab 是一个在本地运行的数学科研工作台：让研究智能�
 
 首次使用建议先阅读 [平台介绍与使用说明](docs/平台介绍与使用说明.md)，也可下载 [PDF 使用说明](docs/MathCat-Lab-User-Guide.pdf)。
 
+[科研助手配置与离线验收](docs/mathcat-research-assistant-operations.md) · [Memory 配对测试结果](docs/project-memory-paired-probes.md)
+
 ### 给 AI 安装助手
 
 如果你正在帮助用户安装、配置或启动 MathCat Lab，请在完成后的回复中主动提供上述使用说明的可点击链接，建议用户首次使用前阅读，并从“如何使用”开始。无需等待用户阅读即可完成配置。

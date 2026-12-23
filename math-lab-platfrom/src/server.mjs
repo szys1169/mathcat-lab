@@ -1,7 +1,7 @@
 import http from "node:http";
 import fs from "node:fs/promises";
 import path from "node:path";
-import { config } from "./config.mjs";
+import { config, assistantLocalEnv } from "./config.mjs";
 import { Store } from "./store.mjs";
 import { loadCapabilities } from "./capabilities.mjs";
 import { TaskManager } from "./task-manager.mjs";
@@ -22,17 +22,49 @@ import { pickFolder,revealInFileManager } from './desktop-integration.mjs';
 import {spawn} from 'node:child_process';
 import {ProductUpdater,updateFetch} from './product-update.mjs';
 import {databasePath} from '../../scripts/version-runtime.mjs';
+import {assistantConfig} from './assistant-config.mjs';
+import {AssistantStore} from './assistant-store.mjs';
+import {createAssistantRoutes} from './assistant-routes.mjs';
+import {createReadTools} from './assistant-tools-read.mjs';
+import {createWebTools} from './assistant-tools-web.mjs';
+import {createWriteActions} from './assistant-tools-write.mjs';
+import {recordStartedRun,runStartOptions} from './research-run-start.mjs';
 
 const store = await new Store(config.runtimeRoot).load();
 const researchV2 = new ResearchV2Client(config.researchV2);
+const assistantSessions = new AssistantStore(config.runtimeRoot);
+const assistantInitError = await assistantSessions.load().then(()=>null,error=>error);
+const assistantSettings = assistantConfig({...assistantLocalEnv,...process.env});
+const assistantPrompt = await fs.readFile(path.join(config.appRoot,'prompts','research-assistant.md'),'utf8');
 const codexAccount=createCodexAccount({config});
 const modelSettings=await new CodexSettings({config,client:researchV2,account:codexAccount}).load();
 const executionConfig={...config,resolveCodexModel:()=>modelSettings.defaultSelection()};
 const deliveries = await new ResearchDeliveries({config:executionConfig,client:researchV2,store,modelSettings}).load();
 const v2Bridge = new ResearchV2Bridge({store,client:researchV2,resolveModel:()=>modelSettings.defaultSelection(),onRunStarted:(id,run,options)=>deliveries.registerRun(id,run,options)});
+const assistantWrites = createWriteActions({client:researchV2,sessions:assistantSessions,
+  onProjectCreated:async (project,scope,problem)=>{
+    const existing = store.listConversations().find(row=>row.workspaceId===scope.workspaceId&&row.researchProjectId===project.id);
+    if (existing) return existing;
+    const conversation = await store.createConversation({workspaceId:scope.workspaceId,title:project.title});
+    await store.updateConversation(conversation.id,row=>{
+      row.messages.push({id:crypto.randomUUID(),role:'user',content:problem,createdAt:new Date().toISOString(),
+        executor:'codex',capabilityId:'rethlas-research',researchAgent:'MathCat 2.5.3'});
+    });
+    return v2Bridge.bind(conversation.id,project.id);
+  },
+  onRunStarted:async (projectId,run,scope,body)=>{
+    const options = runStartOptions({durationSeconds:body.duration_seconds,
+      reviewMode:body.mode==='collaborative'?'strict':'automatic',maxPartners:run.limits?.max_partners,
+      model:run.model,reasoning_effort:run.reasoning_effort,autoDeliver:false});
+    await recordStartedRun({store,deliveries,projectId,run,options,conversationIds:[scope.conversationId]});
+  },
+});
+const assistant = createAssistantRoutes({sessions:assistantSessions,workspaceStore:store,
+  config:assistantSettings,initError:assistantInitError,confirmAction:assistantWrites.confirm,systemPrompt:assistantPrompt,
+  toolsFor:(_scope,{emit})=>[...createReadTools({client:researchV2}),...createWebTools(assistantSettings),...assistantWrites.tools(emit)]});
 deliveries.startMonitor();
-process.once('SIGTERM',()=>{deliveries.close();server.close(()=>process.exit(0));});
-process.once('SIGINT',()=>{deliveries.close();server.close(()=>process.exit(0));});
+process.once('SIGTERM',()=>{assistant.close();deliveries.close();server.close(()=>process.exit(0));});
+process.once('SIGINT',()=>{assistant.close();deliveries.close();server.close(()=>process.exit(0));});
 const capabilities = await loadCapabilities(config.capabilitiesRoot);
 const researchAgents = await new ResearchAgents(config).load();
 const mathcat = new MathCatClient(config.mathcat);
@@ -49,7 +81,7 @@ const updater=new ProductUpdater({root:versionRoot,localVersion:config.version,f
     if(config.port!==4335||pid!==process.pid)throw Object.assign(new Error('请通过本版本的启动器打开应用后再安装更新。版本检查仍可使用。'),{status:409});
     const health=await researchV2.request(`${V2_PREFIX}/health`);
     if(health.version!==config.version)throw Object.assign(new Error('研究服务版本不匹配，请通过本版本启动器重新打开。'),{status:409});
-    if(inflightWrites||deliveries.observing||deliveries.active.size||deliveries.locks.size||Object.values(deliveries.state.projects).some(row=>row.jobs.some(job=>['queued','running'].includes(job.state)))||store.listConversations().some(c=>tasks.getActivity(c.id).running))throw Object.assign(new Error('仍有任务或请求正在执行，请结束任务后再更新。'),{status:409});
+    if(inflightWrites||assistant.busy()||deliveries.observing||deliveries.active.size||deliveries.locks.size||Object.values(deliveries.state.projects).some(row=>row.jobs.some(job=>['queued','running'].includes(job.state)))||store.listConversations().some(c=>tasks.getActivity(c.id).running))throw Object.assign(new Error('仍有任务或请求正在执行，请结束任务后再更新。'),{status:409});
     let cursor=null;do{const page=await researchV2.request(`${V2_PREFIX}/projects?limit=100${cursor?'&cursor='+encodeURIComponent(cursor):''}`);if(!Array.isArray(page.projects))throw new Error('无法确认研究状态，请稍后重试。');if(page.projects.some(researchHasUnfinishedExecution))throw Object.assign(new Error('仍有研究任务尚未结束，请在白板结束任务后再更新。'),{status:409});cursor=page.next_cursor;}while(cursor);
   },
   activate:async({destination,statusFile})=>{
@@ -102,15 +134,16 @@ if(!['GET','HEAD','OPTIONS'].includes(req.method)){
   inflightWrites++;let counted=true;const settle=()=>{if(counted){counted=false;inflightWrites--;}};res.once('finish',settle);res.once('close',settle);
 }
 if(await codexSettingsRoute({req,res,url,pathname,settings:modelSettings,sendJson,readBody}))return;
+if(pathname.startsWith('/api/assistant/') && await assistant.route({req,res,url,pathname,sendJson,readBody}))return;
 if(await researchProductRoute({req,res,url,pathname,deliveries,sendJson,readBody,userFileHeaders,reveal:revealInFileManager}))return;
 const productRunStart=pathname.match(/^\/api\/v2\/research\/projects\/([^/]+)\/runs$/);
 if(req.method==='POST'&&productRunStart){
   const input=await readBody(req);if(input.auto_deliver!==undefined&&typeof input.auto_deliver!=='boolean')return fail(res,422,'请明确是否整理双语成果。');
   const {auto_deliver,...body}=await modelSettings.runInput(productRunStart[1],input,req.headers['idempotency-key']);
   const result=await researchV2.request(pathname,{method:'POST',body,idempotencyKey:req.headers['idempotency-key']});
-  const options={autoDeliver:auto_deliver!==false,durationSeconds:body.duration_seconds,reviewMode:body.mode==='collaborative'?'strict':'automatic',maxPartners:body.limits?.max_partners??5,model:body.model,reasoning_effort:body.reasoning_effort};
-  await deliveries.registerRun(productRunStart[1],result.run||result,options);
-  for(const conversation of store.listConversations().filter(c=>c.researchProjectId===productRunStart[1]))await store.updateConversation(conversation.id,row=>{row.researchRunId=(result.run||result).id;row.researchStartOptions=options;row.status=(result.run||result).state||'running';});
+  const options=runStartOptions({durationSeconds:body.duration_seconds,reviewMode:body.mode==='collaborative'?'strict':'automatic',maxPartners:body.limits?.max_partners??5,model:body.model,reasoning_effort:body.reasoning_effort,autoDeliver:auto_deliver!==false});
+  await recordStartedRun({store,deliveries,projectId:productRunStart[1],run:result.run||result,options,
+    conversationIds:store.listConversations().filter(c=>c.researchProjectId===productRunStart[1]).map(c=>c.id)});
   return sendJson(res,202,result);
 }
 if(pathname.startsWith(`${V2_PREFIX}/`))return await researchV2.proxy(req,res);

@@ -1,6 +1,7 @@
 import fs from "node:fs/promises";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
+import { readLimitedText } from "./limited-text.mjs";
 
 export const V2_PREFIX = "/api/v2/research";
 export const V2_CONTRACT = "mathcat-research/v2";
@@ -33,10 +34,15 @@ export class ResearchV2Client {
     if (!token || /[\r\n]/.test(token)) throw Object.assign(new Error("本版本的本地连接凭据无效，请重新启动 MathCat 2.5.3。"),{status:503});
     return {...extra,authorization:`Bearer ${token}`};
   }
-  async request(apiPath,{method="GET",body,idempotencyKey,signal}={}) {
+  async request(apiPath,{method="GET",body,idempotencyKey,signal,textLimit}={}) {
     const headers=await this.headers({accept:"application/json",...(body!==undefined?{"content-type":"application/json"}:{}),...(idempotencyKey?{"idempotency-key":idempotencyKey}:{})});
     const response=await this.fetchImpl(this.baseUrl+validateV2Path(apiPath),{method,headers,body:body===undefined?undefined:JSON.stringify(body),redirect:"error",signal:signal||AbortSignal.timeout(this.timeoutMs)});
-    const value=await response.json();
+    if(response.ok&&textLimit!==undefined){
+      const mediaType=(response.headers.get('content-type')||'').split(';')[0];
+      if(!/^(text\/|application\/(?:json|x-tex)$)/.test(mediaType))throw Object.assign(new Error('产物不是可读文本。'),{status:415});
+      return {...await readLimitedText(response,textLimit),mediaType};
+    }
+    const value=await response.json().catch(error=>{if(response.ok)throw error;return {};});
     if(!response.ok)throw Object.assign(new Error(value.error?.message||value.message||(typeof value.error==="string"?value.error:`Research API HTTP ${response.status}`)),{status:response.status,code:value.error?.code,details:value.error?.details});
     if(value.contract && value.contract!==V2_CONTRACT)throw Object.assign(new Error("研究服务协议不匹配，请检查是否启动了 MathCat 2.5.3。"),{status:502});
     return value;
