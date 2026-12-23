@@ -62,15 +62,15 @@ async fn submission_recovery_failed_submit_does_not_stage_empty_wait_plan() {
         pending(&p, "r").is_none(),
         "failed mathematical action must not freeze an approval barrier"
     );
-    assert!(array(&p, "planning_proposals").is_empty());
-    assert!(array(&p, "reviews").is_empty());
+    assert_eq!((array(&p, "planning_proposals")).len(), 0);
+    assert_eq!((array(&p, "reviews")).len(), 0);
     assert_eq!(p["sessions"][0]["state"], "idle");
     assert_eq!(
         p["sessions"][0]["last_error"]["code"],
         "PREMISE_READ_REQUIRED"
     );
     assert!(!blocked(&p, &p["sessions"][0]));
-    assert_eq!(p["action_receipts"][0]["status"], "rejected");
+    assert_eq!(p["action_receipts"][0]["status"], "deferred");
 }
 
 #[test]
@@ -148,14 +148,54 @@ fn research_phase_assignment_batch_waits_and_approval_applies_once() {
     assert!(blocked(&s, entity(&s, "sessions", "main").unwrap()));
     assert!(!blocked(&s, entity(&s, "sessions", "partner").unwrap()));
     let input = json!({"expected_revision":1,"decision":"approve"});
+    let stable_ids: Vec<Value> = array(&s, "action_receipts")
+        .iter()
+        .map(|r| r["id"].clone())
+        .collect();
     decide(&mut s, plan["id"].as_str().unwrap(), &input, &None).unwrap();
     assert_eq!(array(&s, "sessions").len(), 3);
+    let new_partner = array(&s, "sessions").last().unwrap();
+    assert!(new_partner["task_contract_ref"].is_object());
+    assert_eq!(
+        entity(&s, "tasks", new_partner["task_id"].as_str().unwrap()).unwrap()["task_contract_ref"],
+        new_partner["task_contract_ref"]
+    );
     assert_eq!(
         entity(&s, "sessions", "main").unwrap()["focus"],
         "Prove global theorem"
     );
     assert!(!blocked(&s, entity(&s, "sessions", "main").unwrap()));
     assert!(decide(&mut s, plan["id"].as_str().unwrap(), &input, &None).is_err());
+    assert_eq!(
+        array(&s, "action_receipts")
+            .iter()
+            .map(|r| r["id"].clone())
+            .collect::<Vec<_>>(),
+        stable_ids
+    );
+}
+
+#[test]
+fn harness_action_approval_rejects_changed_frozen_payload() {
+    let mut s = state();
+    let plan = submit(
+        &mut s,
+        json!([{"type":"request_partner","focus":"original lemma"}]),
+    );
+    s["planning_proposals"][0]["actions"][0]["focus"] = json!("changed lemma");
+    let before = s.clone();
+    assert_eq!(
+        decide(
+            &mut s,
+            plan["id"].as_str().unwrap(),
+            &json!({"expected_revision":1,"decision":"approve"}),
+            &None
+        )
+        .unwrap_err()
+        .code,
+        "ACTION_PAYLOAD_CONFLICT"
+    );
+    assert_eq!(s, before);
 }
 
 #[test]

@@ -125,6 +125,7 @@ pub(super) fn apply_action(
     if actor["run_id"] != run || !matches!(actor["role"].as_str(), Some("main" | "partner")) {
         return Err(err("INVALID_ROLE", "仅研究猫可提交研究记录"));
     }
+    super::action_policy::authorize_session_action(state, session, action)?;
     if kind == "frame_problem" {
         let current = spec(state);
         if actor["role"] != "main" {

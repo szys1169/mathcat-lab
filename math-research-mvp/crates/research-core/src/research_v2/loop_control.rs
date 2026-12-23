@@ -107,6 +107,11 @@ pub(super) fn mark_memories_supplied(session: &mut Value, prepared: &Value) {
             seen.push(memory["id"].clone());
         }
     }
+    for key in array(prepared, "deduplicated_memory_ids") {
+        if !seen.contains(key) {
+            seen.push(key.clone());
+        }
+    }
     session["seen_memory_ids"] = json!(seen);
 }
 
@@ -167,6 +172,16 @@ pub(super) fn postprocess_failure(
     code: &str,
     message: &str,
 ) -> V2Result<Value> {
+    postprocess_committed_failure(state, session_id, code, message, false)
+}
+
+pub(super) fn postprocess_committed_failure(
+    state: &mut Value,
+    session_id: &str,
+    code: &str,
+    message: &str,
+    preserve_plan: bool,
+) -> V2Result<Value> {
     let snapshot = entity(state, "sessions", session_id)
         .cloned()
         .ok_or_else(|| err("NOT_FOUND", "会话不存在"))?;
@@ -180,7 +195,8 @@ pub(super) fn postprocess_failure(
         entity_mut(state, "sessions", session_id)?["invocation_in_flight"] = json!(false);
         return Ok(json!({"fault":false}));
     }
-    if snapshot["role"] == "main"
+    if !preserve_plan
+        && snapshot["role"] == "main"
         && snapshot["last_output_artifact_id"].is_string()
         && array(state, "planning_proposals").iter().any(|plan| {
             plan["session_id"] == session_id

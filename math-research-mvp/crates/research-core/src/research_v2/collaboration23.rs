@@ -202,7 +202,15 @@ pub(super) fn prepare_commands(
         .filter(|c| {
             c["run_id"] == run_id
                 && c["status"] == "queued"
-                && (capture["phase"] != "urgent_attention" || c["priority"] == "urgent")
+                && (capture["phase"] != "urgent_attention" || super::scheduler::critical(c))
+                && (super::scheduler::critical(c)
+                    || super::scheduler::event_ready(
+                        state,
+                        session_id,
+                        "commands",
+                        &c["id"],
+                        capture["prepared_at"].as_str().unwrap_or_default(),
+                    ))
         })
         .cloned()
         .collect();
@@ -256,6 +264,7 @@ pub(super) fn confirm_delivery(
 }
 
 pub(super) fn failed_delivery(state: &mut Value, session_id: &str, code: &str) -> V2Result<()> {
+    super::scheduler::fail_delivery(state, session_id);
     let session = entity(state, "sessions", session_id)
         .cloned()
         .unwrap_or(Value::Null);
@@ -343,9 +352,11 @@ pub(super) fn command_response(
     action: &Value,
     artifact: &Value,
 ) -> V2Result<Value> {
-    if !entity(state, "sessions", session_id).is_some_and(|s| s["role"] == "main") {
-        return Err(err("INVALID_ROLE", "只有领研猫处置人类意见"));
-    }
+    super::action_policy::authorize_session_action(
+        state,
+        session_id,
+        &json!({"type":"command_response"}),
+    )?;
     let command_id = text_field(action, "command_id")?;
     validate_source_commands(
         state,

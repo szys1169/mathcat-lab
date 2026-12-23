@@ -1,0 +1,32 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import {execute} from './research-tools.mjs';
+const hash = text => crypto.createHash('sha256').update(text).digest('hex');
+
+test('role view reads only scoped exact sources and reports role', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(),'mathcat-role-'));
+  t.after(() => fs.rm(root,{recursive:true,force:true}));
+  const evidence = path.join(root,'evidence'); await fs.mkdir(evidence);
+  await fs.writeFile(path.join(evidence,'proof.txt'),'exact proof');
+  const context = {role:'memory',deadline_at:null,artifact_root:evidence,allowed_operations:['context-summary','read-statement','read-evidence'],statements:[{id:'s',revision:2,text:'forall x',sha256:hash('forall x')}],artifacts:[{id:'a',path:path.join(evidence,'proof.txt'),sha256:hash('exact proof')}]};
+  const save = () => fs.writeFile(path.join(root,'.mathcat-context.json'),JSON.stringify(context));
+  await save();
+  assert.equal((await execute('context-summary',{}, {cwd:root})).role,'memory');
+  assert.equal((await execute('read-statement',{id:'s',revision:2},{cwd:root})).text,'forall x');
+  assert.equal((await execute('read-evidence',{id:'a'},{cwd:root})).text,'exact proof');
+  await assert.rejects(execute('read-statement',{id:'hidden'},{cwd:root}),/not in this session/);
+  await assert.rejects(execute('read-statement',{id:'s',revision:1},{cwd:root}),/revision mismatch/);
+  await assert.rejects(execute('search-arxiv-theorems',{query:'test'},{cwd:root}),/not allowed/);
+  context.statements[0].text='tampered'; await save();
+  await assert.rejects(execute('read-statement',{id:'s'},{cwd:root}),/hash mismatch/);
+  await fs.writeFile(path.join(evidence,'proof.txt'),'changed');
+  await assert.rejects(execute('read-evidence',{id:'a'},{cwd:root}),/hash mismatch/);
+  const outside = path.join(root,'outside.txt'); await fs.writeFile(outside,'outside');
+  await fs.symlink(outside,path.join(evidence,'escape'));
+  context.artifacts=[{id:'escape',path:path.join(evidence,'escape'),sha256:hash('outside')}]; await save();
+  await assert.rejects(execute('read-evidence',{id:'escape'},{cwd:root}),/escaped/);
+});

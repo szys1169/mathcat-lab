@@ -49,6 +49,7 @@ pub type V2Result<T> = Result<T, V2Error>;
 pub struct V2Store {
     pool: SqlitePool,
     root: PathBuf,
+    changes: tokio::sync::watch::Sender<u64>,
 }
 
 fn digest(bytes: &[u8]) -> String {
@@ -59,6 +60,25 @@ fn text<'a>(value: &'a Value, field: &str) -> &'a str {
 }
 fn array(value: &Value, field: &str) -> Vec<Value> {
     value[field].as_array().cloned().unwrap_or_default()
+}
+
+/// Additive defaults only: reads never migrate, and existing records are retained.
+fn initialize_harness(document: &mut Value) -> V2Result<()> {
+    let fields = document
+        .as_object_mut()
+        .ok_or_else(|| V2Error::new("INVALID_STATE", "Project must be an object."))?;
+    fields
+        .entry("harness_schema_version")
+        .or_insert_with(|| json!(1));
+    for field in [
+        "task_contracts",
+        "invocation_records",
+        "action_receipts",
+        "dispatch_batches",
+    ] {
+        fields.entry(field).or_insert_with(|| json!([]));
+    }
+    Ok(())
 }
 
 impl V2Store {
@@ -92,7 +112,18 @@ impl V2Store {
             .bind(now())
             .execute(&pool)
             .await?;
-        Ok(Self { pool, root })
+        let (changes, _) = tokio::sync::watch::channel(0);
+        Ok(Self {
+            pool,
+            root,
+            changes,
+        })
+    }
+
+    /// A hint to reread committed state, shared by clones of this Store only.
+    #[must_use]
+    pub fn subscribe_changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.changes.subscribe()
     }
 
     #[must_use]
@@ -195,6 +226,7 @@ impl V2Store {
         ] {
             document[field] = json!([]);
         }
+        initialize_harness(&mut document)?;
         let event = json!({"contract":CONTRACT,"schema_version":1,"event_id":new_id(),"project_id":id,"seq":1,"research_revision":1,"type":"project.created","occurred_at":created_at,"payload":{"id":id}});
         sqlx::query("INSERT INTO v2_projects VALUES(?,?,1,1)")
             .bind(&id)
@@ -213,6 +245,8 @@ impl V2Store {
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
+        self.changes
+            .send_modify(|sequence| *sequence = sequence.wrapping_add(1));
         Ok(document)
     }
 
@@ -264,6 +298,7 @@ impl V2Store {
         }
         let original = project.clone();
         let result = update(&mut project)?;
+        initialize_harness(&mut project)?;
         if project == original {
             return Ok(result);
         }
@@ -289,6 +324,8 @@ impl V2Store {
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
+        self.changes
+            .send_modify(|sequence| *sequence = sequence.wrapping_add(1));
         Ok(result)
     }
 
@@ -480,6 +517,10 @@ impl V2Store {
     /// Exact evidence remains accessible even when a short retrieval result is returned.
     pub async fn memory_search(&self, project_id: &str, query: &str) -> V2Result<Vec<Value>> {
         let project = self.read(project_id).await?;
+        Self::memory_search_snapshot(&project, query)
+    }
+
+    pub fn memory_search_snapshot(project: &Value, query: &str) -> V2Result<Vec<Value>> {
         let mut terms: Vec<String> = query
             .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
             .map(str::to_lowercase)
@@ -502,7 +543,7 @@ impl V2Store {
             "reviews",
             "artifacts",
         ] {
-            for value in array(&project, field) {
+            for value in array(project, field) {
                 if !value["problem_version"].is_null()
                     && value["problem_version"] != project["problem_version"]
                 {
@@ -521,11 +562,11 @@ impl V2Store {
                     entry["memory_collection"] = json!(field);
                     entry["relevance_matches"] = json!(score);
                     for key in ["text", "body", "claim"] {
-                        if let Some(body) = entry[key].as_str() {
-                            if body.chars().count() > 2000 {
-                                entry[key] = json!(body.chars().take(2000).collect::<String>());
-                                entry["excerpt"] = json!(true);
-                            }
+                        if let Some(body) = entry[key].as_str()
+                            && body.chars().count() > 2000
+                        {
+                            entry[key] = json!(body.chars().take(2000).collect::<String>());
+                            entry["excerpt"] = json!(true);
                         }
                     }
                     results.push((score * 10 + usize::from(field == "facts"), entry));
@@ -683,6 +724,62 @@ async fn safe_directory(root: &Path, path: &Path) -> V2Result<PathBuf> {
 }
 
 fn validate_update(before: &Value, after: &Value, event_type: &str) -> V2Result<()> {
+    let saved = after["invocation_records"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    let mut by_id = std::collections::HashMap::new();
+    for record in saved {
+        if record["id"].as_str().is_none_or(str::is_empty)
+            || record["payload_sha256"]
+                != format!(
+                    "{:x}",
+                    Sha256::digest(record["payload"].to_string().as_bytes())
+                )
+            || !matches!(
+                record["status"].as_str(),
+                Some("output_saved" | "committed" | "stale")
+            )
+        {
+            return Err(V2Error::new(
+                "INVALID_INVOCATION",
+                "Invalid saved invocation identity, payload or status.",
+            ));
+        }
+        if by_id
+            .insert(record["id"].as_str().unwrap_or_default(), record)
+            .is_some()
+        {
+            return Err(V2Error::new(
+                "INVALID_INVOCATION",
+                "Duplicate invocation identity.",
+            ));
+        }
+    }
+    for old in before["invocation_records"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice)
+    {
+        let Some(new) = by_id.get(old["id"].as_str().unwrap_or_default()) else {
+            return Err(V2Error::new(
+                "IMMUTABLE_HISTORY",
+                "Saved invocations cannot be deleted.",
+            ));
+        };
+        if old["payload"] != new["payload"] || old["payload_sha256"] != new["payload_sha256"] {
+            return Err(V2Error::new(
+                "IMMUTABLE_OUTPUT",
+                "Saved invocation payload cannot change.",
+            ));
+        }
+        if matches!(old["status"].as_str(), Some("committed" | "stale"))
+            && (old["status"] != new["status"] || old["result"] != new["result"])
+        {
+            return Err(V2Error::new(
+                "IMMUTABLE_COMMIT",
+                "Committed invocations cannot be reopened or rewritten.",
+            ));
+        }
+    }
     for field in ["id", "workspace_path", "created_at", "contract"] {
         if before[field] != after[field] {
             return Err(V2Error::new(
@@ -742,6 +839,201 @@ fn validate_update(before: &Value, after: &Value, event_type: &str) -> V2Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn harness_scheduler_subscribe_race() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = V2Store::connect(&temp.path().join("s.sqlite"), &temp.path().join("data"))
+            .await
+            .unwrap();
+        let p = store
+            .create_project(json!({"problem":"wake fixture"}), "wake")
+            .await
+            .unwrap();
+        let pid = p["id"].as_str().unwrap();
+        let mut changes = store.subscribe_changes();
+        let scanned = store.read(pid).await.unwrap();
+        store
+            .clone()
+            .mutate(pid, "fixture.changed", None, |s| {
+                s["title"] = json!("committed between scan and wait");
+                Ok(json!({"id":pid}))
+            })
+            .await
+            .unwrap();
+        assert!(
+            changes.has_changed().unwrap(),
+            "commit between scan and wait must remain observable"
+        );
+        changes.changed().await.unwrap();
+        let sequence = *changes.borrow_and_update();
+        assert_ne!(store.read(pid).await.unwrap(), scanned);
+        store
+            .mutate(pid, "fixture.noop", None, |_| Ok(Value::Null))
+            .await
+            .unwrap();
+        let failed: V2Result<Value> = store
+            .mutate(pid, "fixture.failed", None, |s| {
+                s["title"] = json!("must roll back");
+                Err(V2Error::new("FAIL", "injected"))
+            })
+            .await;
+        assert!(failed.is_err());
+        assert!(!changes.has_changed().unwrap());
+        assert_eq!(*changes.borrow(), sequence);
+    }
+
+    #[tokio::test]
+    async fn harness_scheduler_cross_process_fallback() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = temp.path().join("s.sqlite");
+        let root = temp.path().join("data");
+        let store = V2Store::connect(&db, &root).await.unwrap();
+        let other = V2Store::connect(&db, &root).await.unwrap();
+        let p = store
+            .create_project(json!({"problem":"independent connection"}), "cross")
+            .await
+            .unwrap();
+        let pid = p["id"].as_str().unwrap();
+        let changes = store.subscribe_changes();
+        other
+            .mutate(pid, "fixture.remote", None, |s| {
+                s["title"] = json!("external commit");
+                Ok(Value::Null)
+            })
+            .await
+            .unwrap();
+        assert!(!changes.has_changed().unwrap());
+        assert_eq!(store.read(pid).await.unwrap()["title"], "external commit");
+    }
+
+    #[tokio::test]
+    async fn harness_new_project_has_empty_collections() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = V2Store::connect(&temp.path().join("state.sqlite"), &temp.path().join("data"))
+            .await
+            .unwrap();
+        let project = store
+            .create_project(json!({"problem":"fixture"}), "new")
+            .await
+            .unwrap();
+        assert_eq!(project["harness_schema_version"], 1);
+        for field in [
+            "task_contracts",
+            "invocation_records",
+            "action_receipts",
+            "dispatch_batches",
+        ] {
+            assert_eq!(project[field], json!([]));
+        }
+    }
+
+    #[tokio::test]
+    async fn harness_legacy_document_preserves_history() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = V2Store::connect(&temp.path().join("state.sqlite"), &temp.path().join("data"))
+            .await
+            .unwrap();
+        let p = store
+            .create_project(json!({"problem":"fixture"}), "legacy")
+            .await
+            .unwrap();
+        let id = p["id"].as_str().unwrap();
+        let artifact = store
+            .put_artifact(id, "proof.md", b"original proof", "text/markdown")
+            .await
+            .unwrap();
+        let mut legacy = store.read(id).await.unwrap();
+        for field in [
+            "harness_schema_version",
+            "task_contracts",
+            "invocation_records",
+            "action_receipts",
+            "dispatch_batches",
+        ] {
+            legacy.as_object_mut().unwrap().remove(field);
+        }
+        legacy["sessions"] = json!([{"id":"old-session","state":"closed"}]);
+        legacy["usage"] = json!([{"id":"old-call","state":"succeeded","input_tokens":23}]);
+        legacy["facts"] = json!([{"id":"old-fact","assurance":"model_reviewed","proof_artifact_id":artifact["id"]}]);
+        sqlx::query("UPDATE v2_projects SET document=? WHERE id=?")
+            .bind(legacy.to_string())
+            .bind(id)
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            store.read(id).await.unwrap(),
+            legacy,
+            "read must not migrate"
+        );
+        let events = store.events(id, 0).await.unwrap();
+        let failed: V2Result<Value> = store
+            .mutate(id, "harness.failed", None, |state| {
+                state["title"] = json!("must roll back");
+                Err(V2Error::new("FIXTURE_ERROR", "failed mutation"))
+            })
+            .await;
+        assert!(failed.is_err());
+        assert_eq!(store.read(id).await.unwrap(), legacy);
+        assert_eq!(store.events(id, 0).await.unwrap(), events);
+        store
+            .mutate(id, "harness.initialized", None, |_| Ok(json!({})))
+            .await
+            .unwrap();
+        let upgraded = store.read(id).await.unwrap();
+        assert_eq!(upgraded["harness_schema_version"], 1);
+        for field in [
+            "sessions",
+            "usage",
+            "facts",
+            "artifacts",
+            "nodes",
+            "problem",
+        ] {
+            assert_eq!(upgraded[field], legacy[field]);
+        }
+        assert_eq!(
+            upgraded["revision"].as_u64(),
+            legacy["revision"].as_u64().map(|v| v + 1)
+        );
+        assert_eq!(
+            upgraded["event_cursor"].as_u64(),
+            legacy["event_cursor"].as_u64().map(|v| v + 1)
+        );
+        let after_events = store.events(id, 0).await.unwrap();
+        assert_eq!(&after_events[..events.len()], events.as_slice());
+        assert_eq!(after_events.len(), events.len() + 1);
+        store
+            .mutate(id, "harness.initialized", None, |_| Ok(json!({})))
+            .await
+            .unwrap();
+        assert_eq!(store.read(id).await.unwrap(), upgraded);
+        assert_eq!(store.events(id, 0).await.unwrap(), after_events);
+        // Subsequent writes retain records already populated by later tasks.
+        store
+            .mutate(id, "harness.recorded", None, |state| {
+                state["task_contracts"] = json!([{"id":"contract-1","revision":1}]);
+                state["action_receipts"] = json!([{"id":"receipt-1"}]);
+                Ok(json!({}))
+            })
+            .await
+            .unwrap();
+        let populated = store.read(id).await.unwrap();
+        store
+            .mutate(id, "harness.initialized", None, |_| Ok(json!({})))
+            .await
+            .unwrap();
+        assert_eq!(store.read(id).await.unwrap(), populated);
+        assert_eq!(
+            store
+                .read_artifact(id, artifact["id"].as_str().unwrap())
+                .await
+                .unwrap()
+                .1,
+            b"original proof"
+        );
+    }
     use chrono::{Duration as ChronoDuration, Utc};
     async fn setup() -> (tempfile::TempDir, V2Store, String) {
         let tmp = tempfile::tempdir().unwrap();
@@ -969,11 +1261,13 @@ mod tests {
                 s.admit_candidate(&id, "c").await.unwrap_err().code,
                 "RUN_NOT_ACTIVE"
             );
-            assert!(
-                s.read(&id).await.unwrap()["facts"]
+            assert_eq!(
+                (s.read(&id).await.unwrap()["facts"]
                     .as_array()
                     .unwrap()
-                    .is_empty()
+                    .as_slice())
+                .len(),
+                0
             );
         }
     }
@@ -1061,11 +1355,13 @@ mod tests {
             s.admit_candidate(&id, "c").await.unwrap_err().code,
             "DEPENDENCY_UNTRUSTED"
         );
-        assert!(
-            s.read(&id).await.unwrap()["facts"]
+        assert_eq!(
+            (s.read(&id).await.unwrap()["facts"]
                 .as_array()
                 .unwrap()
-                .is_empty()
+                .as_slice())
+            .len(),
+            0
         );
     }
     #[tokio::test]
@@ -1226,11 +1522,13 @@ mod tests {
         .await
         .unwrap();
         assert!(s.admit_candidate(&id, "c").await.is_err());
-        assert!(
-            s.read(&id).await.unwrap()["facts"]
+        assert_eq!(
+            (s.read(&id).await.unwrap()["facts"]
                 .as_array()
                 .unwrap()
-                .is_empty()
+                .as_slice())
+            .len(),
+            0
         );
     }
     #[tokio::test]
@@ -1245,11 +1543,13 @@ mod tests {
             s.admit_candidate(&id, "c").await.unwrap_err().code,
             "ARTIFACT_CORRUPTED"
         );
-        assert!(
-            s.read(&id).await.unwrap()["facts"]
+        assert_eq!(
+            (s.read(&id).await.unwrap()["facts"]
                 .as_array()
                 .unwrap()
-                .is_empty()
+                .as_slice())
+            .len(),
+            0
         );
     }
 }

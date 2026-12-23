@@ -210,6 +210,11 @@ fn closed_partner_review_notifies_waiting_main_without_reopening_partner() {
             json!(["review", "candidate", "review-artifact"])
         );
         super::tick_at(&mut state, "run", &None, "2026-09-07T00:00:02+00:00").unwrap();
+        assert_eq!(
+            state["sessions"][0]["state"], "waiting",
+            "ordinary review notification waits for the fixed window"
+        );
+        super::tick_at(&mut state, "run", &None, "2026-09-07T00:00:03+00:00").unwrap();
         assert_eq!(state["sessions"][0]["state"], "idle");
         assert_eq!(state["sessions"][0]["phase"], "coordination");
         assert_eq!(state["sessions"][1]["state"], "closed");

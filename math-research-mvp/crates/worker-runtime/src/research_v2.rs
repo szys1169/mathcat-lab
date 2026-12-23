@@ -407,13 +407,13 @@ fn finalize_turn(
         bounded_diagnostic(stderr),
         evidence.diagnostics.join(" | ")
     ));
-    if let Err(error) = &result {
-        if matches!(error.code.as_str(), "CANCELLED" | "DEADLINE_REACHED") {
-            return Err(TurnError::new(
-                &error.code,
-                format!("{}；{diagnostics}", error.message),
-            ));
-        }
+    if let Err(error) = &result
+        && matches!(error.code.as_str(), "CANCELLED" | "DEADLINE_REACHED")
+    {
+        return Err(TurnError::new(
+            &error.code,
+            format!("{}；{diagnostics}", error.message),
+        ));
     }
     if let Some(failure) = &evidence.failed {
         return Err(TurnError::new(
@@ -654,16 +654,17 @@ impl V2Backend for CodexV2Backend {
                     output.output_tokens = raw["usage"]["output_tokens"].as_u64();
                     output.cached_input_tokens = raw["usage"]["cached_input_tokens"].as_u64();
                 }
-                if raw["type"] == "item.completed" && raw["item"]["type"] == "agent_message" {
-                    if let Some(text) = raw["item"]["text"].as_str() {
-                        if output.text.len() + text.len() > 8 * 1024 * 1024 {
-                            return Err(TurnError::new("RESOURCE", "公开回答超过 8 MiB 限制"));
-                        }
-                        if !output.text.is_empty() {
-                            output.text.push_str("\n\n");
-                        }
-                        output.text.push_str(&redact(text));
+                if raw["type"] == "item.completed"
+                    && raw["item"]["type"] == "agent_message"
+                    && let Some(text) = raw["item"]["text"].as_str()
+                {
+                    if output.text.len() + text.len() > 8 * 1024 * 1024 {
+                        return Err(TurnError::new("RESOURCE", "公开回答超过 8 MiB 限制"));
                     }
+                    if !output.text.is_empty() {
+                        output.text.push_str("\n\n");
+                    }
+                    output.text.push_str(&redact(text));
                 }
                 if let Some(event) = public_event(&raw) {
                     let _ = events.send(event).await;
@@ -901,7 +902,7 @@ mod tests {
                 "model_reasoning_effort=\"high\""
             ]
         );
-        assert!(execution_overrides(None, None).unwrap().is_empty());
+        assert_eq!((execution_overrides(None, None).unwrap()).len(), 0);
         for effort in [
             "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
         ] {

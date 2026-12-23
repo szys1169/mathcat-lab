@@ -304,7 +304,7 @@ mod tests {
         assert_eq!(state["reviews"][0]["report_validated"], false);
         assert_eq!(state["reviews"][0]["report_artifact_id"], "raw-report");
         assert_eq!(state["candidates"][0], candidate);
-        assert!(state["facts"].as_array().unwrap().is_empty());
+        assert_eq!((state["facts"].as_array().unwrap().as_slice()).len(), 0);
         let next = state["reviews"][1]["reviewer_session_id"]
             .as_str()
             .unwrap()
@@ -393,7 +393,7 @@ mod tests {
             );
             assert_eq!(state["reviews"][0]["raw_verification"], original);
             assert_eq!(array(&state, "reviews").len(), 1);
-            assert!(array(&state, "facts").is_empty());
+            assert_eq!((array(&state, "facts")).len(), 0);
         }
     }
     pub(super) fn good() -> Value {

@@ -32,6 +32,7 @@ function page(text,input={}){
 export async function execute(operation,input={},options={}){
   const cwd=await fs.realpath(options.cwd||process.cwd());
   const context=JSON.parse(await fs.readFile(await inside(cwd,path.join(cwd,'.mathcat-context.json')),'utf8'));
+  if(Array.isArray(context.allowed_operations)&&!context.allowed_operations.includes(operation))throw new Error('Operation not allowed for this role');
   const remaining=context.deadline_at===null?Infinity:Date.parse(context.deadline_at)-Date.now();
   if(Number.isNaN(remaining)||remaining<=0)throw new Error('Task deadline reached');
   if(operation==='context-summary'){
@@ -40,7 +41,7 @@ export async function execute(operation,input={},options={}){
       const records=Array.isArray(context[key])?context[key]:[];
       lists[key]={count:records.length,entries:records.slice(0,12).map(r=>({id:r.id,revision:r.revision,kind:r.kind,source_assurance:r.assurance,source_validity:r.validity,title:String(r.title||r.filename||r.name||'').slice(0,180)})),truncated:records.length>12};
     }
-    return {session_id:context.session_id,invocation_id:context.invocation_id,problem_version:context.problem_version,snapshot_revision:context.snapshot_revision??null,deadline_at:context.deadline_at,lists,notice:'Invocation snapshot, not live status. Use targeted search-memory, read-statement or read-evidence; do not print the full context file. Summaries are not proof premises.'};
+    return {role:context.role,task_contract_ref:context.task_contract_ref??null,session_id:context.session_id,invocation_id:context.invocation_id,problem_version:context.problem_version,snapshot_revision:context.snapshot_revision??null,deadline_at:context.deadline_at,lists,notice:'Invocation snapshot, not live status. Use targeted search-memory, read-statement or read-evidence; do not print the full context file. Summaries are not proof premises.'};
   }
   if(['search-memory','search-facts','search-experiences'].includes(operation)){
     const mode=operation==='search-facts'?'facts':operation==='search-experiences'?'experiences':(input.mode||'experiences');

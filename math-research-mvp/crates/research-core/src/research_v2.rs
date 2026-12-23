@@ -24,10 +24,16 @@ use std::{
 use tokio::sync::{Mutex, Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 
+mod action_policy;
 mod collaboration23;
 mod enhancements;
 mod evidence22;
+#[cfg(test)]
+mod harness_tests;
 pub mod interactions;
+mod invocation_actions;
+mod invocation_commit;
+mod invocation_materials;
 mod lab;
 mod loop_control;
 #[cfg(test)]
@@ -37,7 +43,10 @@ mod problem24;
 mod problem_context;
 mod project_control;
 mod proof_tree23;
+mod role_context;
 mod runtime_controls;
+mod scheduler;
+mod task_contracts;
 mod whiteboard24;
 
 #[cfg(test)]
@@ -640,23 +649,22 @@ impl V2Service {
                 | "cancel_task"
                 | "challenge_evidence"
                 | "request_review"
-        ) {
-            if let Err(error) = self.apply_control(project, &command).await {
-                self.store
-                    .mutate(project, "command.failed", None, |state| {
-                        let cmd = entity_mut(
-                            state,
-                            "commands",
-                            command["id"].as_str().unwrap_or_default(),
-                        )?;
-                        cmd["status"] = json!("failed");
-                        cmd["error"] = json!({"code":error.code,"message":error.message});
-                        revision(cmd);
-                        Ok(cmd.clone())
-                    })
-                    .await?;
-                return Err(error);
-            }
+        ) && let Err(error) = self.apply_control(project, &command).await
+        {
+            self.store
+                .mutate(project, "command.failed", None, |state| {
+                    let cmd = entity_mut(
+                        state,
+                        "commands",
+                        command["id"].as_str().unwrap_or_default(),
+                    )?;
+                    cmd["status"] = json!("failed");
+                    cmd["error"] = json!({"code":error.code,"message":error.message});
+                    revision(cmd);
+                    Ok(cmd.clone())
+                })
+                .await?;
+            return Err(error);
         }
         self.launch(project, run).await;
         Ok(entity(
@@ -935,6 +943,7 @@ impl V2Service {
     pub async fn recover(&self) -> V2Result<()> {
         for summary in self.store.list_projects().await? {
             let project = summary["id"].as_str().unwrap_or_default();
+            invocation_commit::recover_saved_outputs(self, project).await?;
             self.store.mutate(project,"project.result_reconciled",None,|state|{refresh_result_states(state);Ok(json!({"result_state":state["result_state"],"result_problem_version":state["result_problem_version"],"result_fact_ids":state["result_fact_ids"]}))}).await?;
             self.store.mutate(project,"session.recovery_checked",None,|state|{
                 for usage in state["usage"].as_array_mut().unwrap() {if matches!(usage["state"].as_str(),Some("running"|"reserved")) {usage["state"]=json!("unknown");usage["failure_class"]=json!("unknown");}}
@@ -982,6 +991,7 @@ impl V2Service {
         run_id: &str,
         shutdown: CancellationToken,
     ) -> V2Result<()> {
+        let mut changes = self.store.subscribe_changes();
         let state = self.store.read(project).await?;
         let run = entity(&state, "runs", run_id).ok_or_else(|| err("NOT_FOUND", "运行不存在"))?;
         if matches!(run["state"].as_str(), Some("created" | "preflighting")) {
@@ -1030,12 +1040,18 @@ impl V2Service {
             .as_str()
             .map(|_| std::time::Instant::now() + Duration::from_secs(remaining(initialized_run)));
         loop {
+            changes.borrow_and_update();
             if shutdown.is_cancelled() {
                 return Ok(());
             }
             let state = self.store.read(project).await?;
             let run =
                 entity(&state, "runs", run_id).ok_or_else(|| err("NOT_FOUND", "运行不存在"))?;
+            let mut wake_boundaries = vec![
+                scheduler::plan_dispatch(&state, run_id, &std::collections::HashSet::new(), &now())
+                    ["next_wake_at"]
+                    .clone(),
+            ];
             if run["state"] == "ended" {
                 return Ok(());
             }
@@ -1181,49 +1197,16 @@ impl V2Service {
                     self.cancel_sessions(&tick, "cancel_session_ids").await;
                 }
                 let live = self.store.read(project).await?;
-                let mut dispatch_order = array(&live, "sessions").iter().collect::<Vec<_>>();
-                dispatch_order.sort_by_key(|s| {
-                    if s["role"] == "reviewer"
-                        && entity(
-                            &live,
-                            "reviews",
-                            s["review_id"].as_str().unwrap_or_default(),
-                        )
-                        .is_some_and(|r| r["priority"] == "critical_premise")
-                    {
-                        0
-                    } else {
-                        match s["role"].as_str() {
-                            Some("main") => 1,
-                            Some("reviewer") => 2,
-                            Some("partner") => 3,
-                            _ => 4,
-                        }
-                    }
-                });
-                for session in dispatch_order {
-                    if session["run_id"] != run_id
-                        || session["state"] != "idle"
-                        || whiteboard24::blocked(&live, session)
-                        || !matches!(
-                            session["role"].as_str(),
-                            Some(
-                                "main" | "partner" | "reviewer" | "advisor" | "memory" | "display"
-                            )
-                        )
-                    {
+                let owned = self.turns.lock().await.keys().cloned().collect();
+                let dispatch = scheduler::plan_dispatch(&live, run_id, &owned, &now());
+                wake_boundaries.push(dispatch["next_wake_at"].clone());
+                for session_id in array(&dispatch, "ready_sessions")
+                    .iter()
+                    .filter_map(Value::as_str)
+                {
+                    let Some(session) = entity(&live, "sessions", session_id) else {
                         continue;
-                    }
-                    let session_id = session["id"].as_str().unwrap_or_default();
-                    if loop_control::current_task(&live, session).is_some_and(|task| {
-                        matches!(
-                            task["state"].as_str(),
-                            Some("paused" | "cancelled" | "superseded")
-                        ) || (task["state"] == "completed"
-                            && !lab::completed_task_has_pending_assignment(&live, session))
-                    }) {
-                        continue;
-                    }
+                    };
                     let mut turns = self.turns.lock().await;
                     if project_control::blocked(&self.store.read(project).await?) {
                         break;
@@ -1245,7 +1228,9 @@ impl V2Service {
                     let r = run_id.to_owned();
                     let s = session_id.to_owned();
                     tokio::spawn(async move {
-                        if let Err(error) = service.execute_turn(&p, &r, &s, token).await {
+                        if let Err(error) = service.execute_turn(&p, &r, &s, token).await
+                            && error.code != "DISPATCH_DEFERRED"
+                        {
                             let _ = service
                                 .store
                                 .mutate(&p, "session.failed", None, |state| {
@@ -1317,11 +1302,27 @@ impl V2Service {
                                 .await;
                         }
                         service.turns.lock().await.remove(&s);
+                        let _ = service
+                            .store
+                            .mutate(&p, "session.dispatch_released", None, |state| {
+                                entity_mut(state, "sessions", &s)?["dispatch_released_at"] =
+                                    json!(now());
+                                Ok(json!({"session_id":s}))
+                            })
+                            .await;
                         let _ = service.refresh_project_control(&p).await;
                     });
                 }
             }
-            tokio::select! {()=shutdown.cancelled()=>return Ok(()),()=tokio::time::sleep(Duration::from_millis(150))=>{}}
+            let latest = self.store.read(project).await?;
+            let owned = self.turns.lock().await.keys().cloned().collect();
+            let plan = scheduler::plan_dispatch(&latest, run_id, &owned, &now());
+            wake_boundaries.push(plan["next_wake_at"].clone());
+            let mut delay = scheduler::wait_duration(&wake_boundaries, &now());
+            if let Some(limit) = monotonic_limit {
+                delay = delay.min(limit.saturating_duration_since(std::time::Instant::now()));
+            }
+            scheduler::wait_for_changes(&mut changes, &shutdown, delay).await;
         }
     }
 
@@ -1346,6 +1347,7 @@ impl V2Service {
                     session["recovery_context"]=json!({"predecessor_session_id":previous["id"],"checkpoint_id":previous["latest_checkpoint_id"],"source_workspace_path":previous["workspace_path"],"last_output_artifact_id":previous["last_output_artifact_id"],"instruction":"读取交接和原始草稿，重新核对无法恢复的条件；未记录推导不得假设已完成，不得恢复已禁止路线。"});
                 }
                 push(state, "sessions", session.clone());
+                task_contracts::ensure_session_contract(state, session["id"].as_str().unwrap_or_default())?;
                 if array(state,"commands").iter().any(|command| command["run_id"]==run_id && command["status"]=="queued" && command["type"]=="human_answer") {
                     lab::transition(state,session["id"].as_str().unwrap_or_default(),"coordination","pending_human_answer",&now())?;
                 }
@@ -1375,10 +1377,13 @@ impl V2Service {
         };
         let _lane = tokio::select! {()=cancel.cancelled()=>return Ok(()),p=self.lanes.acquire()=>p.map_err(|_|err("SHUTDOWN","服务停止"))?};
         let invocation_id = id();
-        let mut prepared=self.store.mutate(project,"invocation.started",None,|state|{
+        let mut captured_prepared = Value::Null;
+        self.store.mutate(project,"invocation.started",None,|state|{
             if project_control::blocked(state) || cancel.is_cancelled() { return Err(err("CANCELLED","项目控制阻止新调用")); }
             let run=entity(state,"runs",run_id).cloned().ok_or_else(||err("NOT_FOUND","运行不存在"))?;
             if !run_live(&run)||run["state"]!="running" {return Err(err("STALE_CONTROL_EPOCH","研究当前不可派发"));}
+            scheduler::sync_batches(state,run_id,&now());
+            if entity(state,"sessions",session_id).is_some_and(|s|!scheduler::ordinary_ready(state,s,&now())) {return Err(err("DISPATCH_DEFERRED","等待普通事件合并窗口"));}
             if unknown_interaction(state){return Err(err("DELIVERY_UNCERTAIN","同项目独立解释终止状态未知，不能回收并发槽位"));}
             let used=array(state,"usage").iter().filter(|u|u["run_id"]==run_id&&u["state"]!="not_dispatched").count() as u64;
             if used>=run["limits"]["max_invocations"].as_u64().unwrap_or(100) {return Err(err("BUDGET_LIMIT","运行调用数上限已到"));}
@@ -1400,24 +1405,36 @@ impl V2Service {
             if role!="main" || !matches!(lab_capture["phase"].as_str(),Some("coordination"|"urgent_attention")) {evidence22::reserve_conditional(state,run_id,session_id,&invocation_id)?;}
             let session=entity_mut(state,"sessions",session_id)?;
             if session["state"]!="idle" {return Err(err("INVALID_STATE","会话不是空闲状态"));}
-            session["state"]=json!("active");session["invocation_in_flight"]=json!(true);revision(session);
+            session["state"]=json!("active");session["invocation_in_flight"]=json!(true);session["current_invocation_id"]=json!(invocation_id);revision(session);
             let session=session.clone();
             for task in state["tasks"].as_array_mut().unwrap(){if task["owner_session_id"]==session_id && (session["task_id"].is_null()||task["id"]==session["task_id"]) && task["state"]=="queued" {task["state"]=json!("running");revision(task);}}
             for review in state["reviews"].as_array_mut().unwrap(){if review["reviewer_session_id"]==session_id {review["state"]=json!("running");revision(review);}}
             let usage=json!({"id":invocation_id,"run_id":run_id,"session_id":session_id,"purpose":if role=="reviewer" {"review"} else if role=="partner" {"collaboration"} else {"research"},"state":"running","input_tokens":null,"output_tokens":null,"cached_input_tokens":null,"cost":null,"started_at":now(),"control_epoch":run["control_epoch"],"model":selected["model"],"reasoning_effort":selected["reasoning_effort"],"model_selection_revision":selected["revision"]});push(state,"usage",usage);
 
-            let memories=array(state,"memories").iter().filter(|memory|memory["problem_version"].is_null()||memory["problem_version"]==state["problem_version"]).filter(|m|m["recipient_session_id"].is_null()||m["recipient_session_id"]==session["id"]).cloned().collect::<Vec<_>>();
+            let memories=array(state,"memories").iter().filter(|memory|memory["problem_version"].is_null()||memory["problem_version"]==state["problem_version"]).filter(|m|m["recipient_session_id"].is_null()||m["recipient_session_id"]==session["id"]).filter(|m|scheduler::memory_ready(state,session_id,m,&lab_capture,&now())).cloned().collect::<Vec<_>>();
+            entity_mut(state,"usage",&invocation_id)?["task_contract_ref"]=session["task_contract_ref"].clone();
             let task_epoch=loop_control::current_task(state,&session).and_then(|task|task["task_epoch"].as_u64());
             let partners=array(state,"sessions").iter().filter(|s|s["run_id"]==run_id&&s["role"]=="partner"&&s["state"]!="closed").map(|s|json!({"id":s["id"],"focus":s["focus"],"state":s["state"]})).collect::<Vec<_>>();
             entity_mut(state,"sessions",session_id)?["pending_followup"]=json!(false);
-            Ok(json!({"invocation_id":invocation_id,"lab":lab_capture,"run":run,"session":session,"commands":commands,"problem":state["problem"],"workspace_path":state["workspace_path"],"memories":memories,"task_epoch":task_epoch,"partners":partners}))
+            let mut prepared=json!({"invocation_id":invocation_id,"lab":lab_capture,"run":run,"session":session,"commands":commands,"problem":state["problem"],"workspace_path":state["workspace_path"],"memories":memories,"task_epoch":task_epoch,"partners":partners});
+            scheduler::deduplicate_input(&mut prepared);
+            scheduler::bind_delivery(state,&prepared,&invocation_id);
+            let receipt=json!({"invocation_id":invocation_id,"run_id":run_id,"session_id":session_id,"contract_ref":prepared["session"]["task_contract_ref"],"state":"prepared"});
+            captured_prepared=prepared;
+            Ok(receipt)
         }).await?;
+        let mut prepared = captured_prepared;
+        prepared["context_snapshot"] = self.store.read(project).await?;
+        task_contracts::validate_contract(
+            &prepared["context_snapshot"],
+            &prepared["lab"]["task_contract"],
+        )?;
         evidence22::prepare_turn(&self.store, project, &mut prepared, &invocation_id).await?;
         if prepared["session"]["native_session_id"].is_null() && role != "reviewer" {
             let query = prepared["session"]["focus"]
                 .as_str()
                 .unwrap_or_else(|| prepared["problem"].as_str().unwrap_or_default());
-            let records = self.store.memory_search(project, query).await?;
+            let records = V2Store::memory_search_snapshot(&prepared["context_snapshot"], query)?;
             prepared["retrieval"] = json!(
                 records
                     .into_iter()
@@ -1427,6 +1444,7 @@ impl V2Service {
                     .collect::<Vec<_>>()
             );
         }
+        scheduler::deduplicate_input(&mut prepared);
         if role == "reviewer" {
             let artifact_id = prepared["session"]["candidate_snapshot"]["proof_artifact_id"]
                 .as_str()
@@ -1438,10 +1456,15 @@ impl V2Service {
             );
         }
         if role == "reviewer" {
-            let mut packet =
-                enhancements::proof_packet(&self.store, project, &prepared["session"]).await?;
+            let mut packet = enhancements::proof_packet_at(
+                &self.store,
+                project,
+                &prepared["session"],
+                &prepared["context_snapshot"],
+            )
+            .await?;
             evidence22::augment_packet(
-                &self.store.read(project).await?,
+                &prepared["context_snapshot"],
                 &prepared["session"],
                 &mut packet,
             );
@@ -1484,11 +1507,49 @@ impl V2Service {
             return Err(err("WORKSPACE_DENIED", "会话目录逃逸数据根目录"));
         }
         let control_path = workspace.join(format!("control-{invocation_id}.json"));
-        let context_state = self.store.read(project).await?;
-        let mut tool_context = enhancements::context(&context_state, &prepared);
-        evidence22::augment_context(&context_state, &prepared, &mut tool_context);
-        enhancements::deploy(&workspace, &prepared, &tool_context).await?;
-        let prompt = build_prompt(&prepared, &role, &control_path);
+        let compiled = role_context::compile_context(
+            &prepared["context_snapshot"],
+            &prepared,
+            &role,
+            &control_path,
+        )?;
+        let tool_context = &compiled["tool_context"];
+        enhancements::deploy(&workspace, &prepared, tool_context).await?;
+        let prompt = compiled["prompt"]
+            .as_str()
+            .ok_or_else(|| err("CONTEXT_INVALID", "缺少prompt"))?
+            .to_owned();
+        let prompt_artifact = self
+            .store
+            .put_artifact(
+                project,
+                &format!("input-prompt-{invocation_id}.txt"),
+                prompt.as_bytes(),
+                "text/plain",
+            )
+            .await?;
+        let context_artifact = self
+            .store
+            .put_artifact(
+                project,
+                &format!("input-context-{invocation_id}.json"),
+                tool_context.to_string().as_bytes(),
+                "application/json",
+            )
+            .await?;
+        let mut manifest = compiled["manifest"].clone();
+        manifest["prompt_artifact_id"] = prompt_artifact["id"].clone();
+        manifest["tool_context_artifact_id"] = context_artifact["id"].clone();
+        let manifest_artifact = self
+            .store
+            .put_artifact(
+                project,
+                &format!("input-manifest-{invocation_id}.json"),
+                manifest.to_string().as_bytes(),
+                "application/json",
+            )
+            .await?;
+        enhancements::deploy_manifest(&workspace, &manifest).await?;
         let binding = SessionBinding {
             project_id: project.into(),
             session_id: session_id.into(),
@@ -1519,7 +1580,9 @@ impl V2Service {
         };
         self.store
             .mutate(project, "invocation.dispatching", None, |state| {
+                task_contracts::validate_contract(state, &prepared["lab"]["task_contract"])?;
                 if cancel.is_cancelled()
+                    || !lab::execution_valid(state, session_id, &prepared["lab"])
                     || !execution_current(
                         state,
                         run_id,
@@ -1531,6 +1594,9 @@ impl V2Service {
                     return Err(err("CANCELLED", "项目已暂停或执行代际改变"));
                 }
                 entity_mut(state, "usage", &invocation_id)?["dispatch_started"] = json!(true);
+                let usage = entity_mut(state, "usage", &invocation_id)?;
+                usage["input_manifest_id"] = manifest_artifact["id"].clone();
+                usage["input_manifest_sha256"] = manifest_artifact["sha256"].clone();
                 Ok(json!({"invocation_id":invocation_id}))
             })
             .await?;
@@ -1663,99 +1729,31 @@ impl V2Service {
         let mut actions = read_control(&control_path)
             .await
             .unwrap_or_else(|error| json!({"actions":[],"protocol_error":error.message}));
-        if role == "reviewer" {
-            actions = verification::normalize(&actions, &prepared["verification_packet"]);
-        }
-        self.store.mutate(project,"message.completed",None,|state|{
-            let usage=entity_mut(state,"usage",&invocation_id)?;usage["state"]=json!("succeeded");usage["input_tokens"]=json!(output.input_tokens);usage["output_tokens"]=json!(output.output_tokens);usage["cached_input_tokens"]=json!(output.cached_input_tokens);usage["ended_at"]=json!(now());
-            let valid=execution_current(state,run_id,epoch,session_id,prepared["task_epoch"].as_u64()) && lab::execution_valid(state,session_id,&prepared["lab"]);
-            evidence22::record_supplied(state,&prepared,&invocation_id);
-            let session=entity_mut(state,"sessions",session_id)?;session["native_session_id"]=json!(output.native_session_id);session["last_output_artifact_id"]=artifact["id"].clone();session["turns_completed"]=json!(session["turns_completed"].as_u64().unwrap_or(0)+1);loop_control::mark_memories_supplied(session,&prepared);session["state"]=json!(if role=="main" || role=="partner"&&session["pending_followup"]==true {"idle"}else if role=="partner"{"waiting"}else{"closed"});revision(session);
-            for task in state["tasks"].as_array_mut().unwrap(){if valid && task["owner_session_id"]==session_id&&task["state"]=="running" {task["state"]=json!(if role=="partner"{"queued"}else{"completed"});revision(task);}}
-            if valid {
-                let node=json!({"id":id(),"node_type":"note","title":if role=="main" {"领研猫进展"}else if role=="partner" {"伙伴猫反馈"}else{"独立审查"},"body":output.text,"body_artifact_id":artifact["id"],"problem_version":prepared["session"]["problem_version"],"work_state":"done","assurance":"unreviewed","validity":"current","revision":1,"author":session_id,"created_at":now()});push(state,"nodes",node);
-                push(state,"memories",json!({"id":id(),"run_id":run_id,"session_id":session_id,"problem_version":prepared["session"]["problem_version"],"kind":role,"text":output.text,"artifact_id":artifact["id"],"created_at":now()}));
-                if role=="partner" {
-                    push(state,"messages",json!({"id":id(),"run_id":run_id,"sender_session_id":session_id,"target_role":"main","kind":"partner_output_ready","priority":"normal","state":"queued","body":{"text":output.text,"artifact_id":artifact["id"],"task_id":prepared["lab"]["task_id"],"assignment_epoch":prepared["lab"]["assignment_epoch"]},"evidence_refs":[artifact["id"]],"trust":"unreviewed","problem_version":prepared["session"]["problem_version"],"created_at":now()}));
-                }
-            }
-            Ok(json!({"session_id":session_id,"artifact_id":artifact["id"],"stale":!valid}))
-        }).await?;
-        let current = self.store.read(project).await?;
-        if !execution_current(
-            &current,
-            run_id,
-            epoch,
-            session_id,
-            prepared["task_epoch"].as_u64(),
-        ) || !lab::execution_valid(&current, session_id, &prepared["lab"])
-        {
-            self.store
-                .mutate(project, "invocation.stale", None, |state| {
-                    entity_mut(state, "sessions", session_id)?["invocation_in_flight"] =
-                        json!(false);
-                    if !project_control::settle_interrupted(state, session_id)? {
-                        lab::fail_turn_at(state, session_id, "CANCELLED", &now())?;
-                        loop_control::fail_review(state, session_id, "CANCELLED");
-                    }
-                    Ok(Value::Null)
-                })
-                .await?;
-            return Ok(());
-        }
-        if matches!(role.as_str(), "main" | "partner") && !actions["checkpoint"].is_null() {
-            self.store
-                .mutate(project, "proof.checkpoint_saved", None, |state| {
-                    validate_action_capture(state, run_id, session_id, epoch, &artifact)?;
-                    lab::checkpoint_at(state, session_id, &actions["checkpoint"], &artifact, &now())
-                        .map(|checkpoint| json!({"checkpoint_id":checkpoint}))
-                })
-                .await?;
-            self.store
-                .export_artifact(
-                    project,
-                    artifact["id"].as_str().unwrap_or_default(),
-                    "研究记录",
-                    &format!(
-                        "交接草稿-{}.md",
-                        artifact["id"].as_str().unwrap_or_default()
-                    ),
-                )
-                .await?;
-        }
-        if role == "reviewer" {
-            self.finish_review(project, run_id, session_id, &actions, &artifact)
-                .await?;
-        } else {
-            self.apply_actions(
-                project, run_id, session_id, epoch, &actions, &artifact, &workspace,
+        actions = invocation_commit::freeze_control(&actions);
+        let frozen_control = self
+            .store
+            .put_artifact(
+                project,
+                &format!("output-control-{invocation_id}.json"),
+                actions.to_string().as_bytes(),
+                "application/json",
             )
             .await?;
-        }
-        let result = self
-            .store
-            .mutate(project, "lab.turn_completed", None, |state| {
-                if !entity(state, "runs", run_id).is_some_and(run_live)
-                    || !lab::execution_valid(state, session_id, &prepared["lab"])
-                {
-                    entity_mut(state, "sessions", session_id)?["invocation_in_flight"] =
-                        json!(false);
-                    return Ok(json!({"stale":true}));
-                }
-                let previous_error =
-                    entity(state, "sessions", session_id).unwrap()["last_error"].clone();
-                let result =
-                    lab::after_turn_at(state, run_id, session_id, &actions, &artifact, &now())?;
-                whiteboard24::after_turn(state, run_id, session_id)?;
-                loop_control::complete_turn(state, session_id, &previous_error, &artifact)?;
-                let session = entity_mut(state, "sessions", session_id)?;
-                session["invocation_in_flight"] = json!(false);
-                session["control_failures"] = json!(0);
-                evidence22::notify_withdrawals(state);
-                Ok(result)
-            })
-            .await?;
-        self.cancel_sessions(&result, "cancel_session_ids").await;
+        artifact["invocation_id"] = json!(invocation_id);
+        artifact["control_sha256"] = frozen_control["sha256"].clone();
+        artifact["control_artifact_id"] = frozen_control["id"].clone();
+        let mut receipt_prepared = prepared.clone();
+        receipt_prepared
+            .as_object_mut()
+            .unwrap()
+            .remove("context_snapshot");
+        receipt_prepared["statement_supply"] = compiled["statement_supply"].clone();
+        receipt_prepared["statement_unavailable"] =
+            compiled["exact_statements"]["unavailable"].clone();
+        let mut payload = json!({"run_id":run_id,"session_id":session_id,"epoch":epoch,"output":artifact,"control":actions,"model":self.config.model,"manifest_ref":manifest_artifact["id"],"prepared":receipt_prepared,"backend_receipt":{"text":output.text,"native_session_id":output.native_session_id,"input_tokens":output.input_tokens,"output_tokens":output.output_tokens,"cached_input_tokens":output.cached_input_tokens}});
+        invocation_materials::prepare(self, project, &mut payload, &workspace).await?;
+        let saved = invocation_commit::save(self, project, &invocation_id, payload).await?;
+        invocation_commit::commit(self, project, &saved).await?;
         Ok(())
     }
 
@@ -1788,6 +1786,11 @@ impl V2Service {
                     "message.completed" | "tool.started" | "activity.delta"
                 ) {
                     collaboration23::confirm_delivery(state, command_ids, invocation)?;
+                    if entity(state, "sessions", session_id)
+                        .is_some_and(|s| s["current_invocation_id"] == invocation)
+                    {
+                        scheduler::confirm_supplied(state, session_id, invocation);
+                    }
                 }
                 let stale = !entity(state, "runs", run_id)
                     .is_some_and(|run| run_live(run) && run["control_epoch"] == epoch);
@@ -1808,6 +1811,7 @@ impl V2Service {
         Ok(())
     }
 
+    #[cfg(test)]
     async fn apply_actions(
         &self,
         project: &str,
@@ -1824,205 +1828,50 @@ impl V2Service {
                 control["protocol_error"].to_string(),
             ));
         }
-        if !control.is_object()
-            || (!control["actions"].is_null() && !control["actions"].is_array())
-            || array(control, "actions").len() > 64
-        {
-            return Err(err(
-                "CONTROL_INVALID",
-                "控制对象的 actions 必须是最多64项的数组",
-            ));
-        }
-        let mut errors = Vec::new();
-        let mut read_requests = Vec::new();
-        let mut normalized_control = control.clone();
-        for action in normalized_control["actions"]
-            .as_array_mut()
-            .into_iter()
-            .flatten()
-        {
-            if action["type"].is_string()
-                && action["action"].is_string()
-                && action["type"] != action["action"]
-            {
-                return Err(err("CONTROL_INVALID", "type 与 action 别名冲突"));
-            }
-            if !action["type"].is_string() && action["action"].is_string() {
-                action["type"] = action["action"].clone();
-            }
-        }
-        let control = &normalized_control;
+        let control = action_policy::canonical_control(control)?;
         let state = self.store.read(project).await?;
         validate_action_capture(&state, run_id, session_id, epoch, artifact)?;
-        // Organization remains behind human approval, but its proposal must not
-        // claim a waiting phase until this output's mathematical actions succeed.
-        let gated = entity(&state, "runs", run_id).is_some_and(|r| r["mode"] == "collaborative")
-            && entity(&state, "sessions", session_id).is_some_and(|s| s["role"] == "main");
-        for (index, action) in array(control, "actions").iter().enumerate() {
-            if gated && whiteboard24::organization(action) {
-                continue;
+        let key = artifact["invocation_id"]
+            .as_str()
+            .or_else(|| artifact["id"].as_str())
+            .ok_or_else(|| err("CONTROL_INVALID", "缺少宿主输出ID"))?;
+        let saved = if let Some(old) = entity(&state, "invocation_records", key) {
+            if old["payload"]["control"] != control {
+                return Err(err("ACTION_PAYLOAD_CONFLICT", "同一输出对应不同动作"));
             }
-            let receipt_id = format!(
-                "{session_id}:{}",
-                action["action_id"].as_str().map_or_else(
-                    || format!("{}:{index}", artifact["id"].as_str().unwrap_or_default()),
-                    str::to_owned
-                )
-            );
-            let hash = digest(&action.to_string());
-            let state = self.store.read(project).await?;
-            if let Some(old) = entity(&state, "action_receipts", &receipt_id) {
-                if old["request_hash"] != hash {
-                    errors.push("同一 action_id 对应不同动作".to_owned());
-                    continue;
-                }
-                if old["status"] == "applied" {
-                    continue;
-                }
-            }
-            let before_action = state.clone();
-            let managed = self
-                .store
-                .mutate(project, "lab.action", None, |state| {
-                    if !entity(state, "runs", run_id)
-                        .is_some_and(|run| run_live(run) && run["control_epoch"] == epoch)
-                        || (!artifact["execution_capture"].is_null()
-                            && !lab::execution_valid(
-                                state,
-                                session_id,
-                                &artifact["execution_capture"],
-                            ))
-                    {
-                        return Err(err("STALE_CONTROL_EPOCH", "动作属于旧控制版本"));
-                    }
-                    collaboration23::validate_source_commands(state, run_id, session_id, action)?;
-                    if entity(state, "sessions", session_id).is_some_and(|s| s["role"] == "main")
-                        && whiteboard24::organization(action)
-                    {
-                        return whiteboard24::execute_organization(
-                            state,
-                            run_id,
-                            session_id,
-                            action,
-                            &self.config.model,
-                        )
-                        .map(|value| json!({"handled":true,"result":value}));
-                    }
-                    if let Some(value) =
-                        problem24::apply_action(state, run_id, session_id, action, artifact)?
-                    {
-                        return Ok(json!({"handled":true,"result":value}));
-                    }
-                    if let Some(value) = lab::apply_action_at(
-                        state,
-                        run_id,
-                        session_id,
-                        action,
-                        artifact,
-                        &self.config.model,
-                        &now(),
-                    )? {
-                        return Ok(json!({"handled":true,"result":value}));
-                    }
-                    if let Some(value) =
-                        proof_tree23::apply_action(state, run_id, session_id, action, artifact)?
-                    {
-                        return Ok(json!({"handled":true,"result":value}));
-                    }
-                    if let Some(value) =
-                        evidence22::apply_action(state, run_id, session_id, action)?
-                    {
-                        return Ok(json!({"handled":true,"result":value}));
-                    }
-                    if let Some(value) =
-                        runtime_controls::feedback_action(state, run_id, session_id, action)?
-                    {
-                        return Ok(json!({"handled":true,"result":value}));
-                    }
-                    Ok(json!({"handled":false}))
-                })
-                .await;
-            let result = match managed {
-                Ok(value) if value["handled"] == true => {
-                    self.cancel_sessions(&value["result"], "cancel_session_ids")
-                        .await;
-                    Ok(value["result"].clone())
-                }
-                Ok(_) => {
-                    self.apply_actions_inner(
-                        project,
-                        run_id,
-                        session_id,
-                        epoch,
-                        &json!({"actions":[action]}),
-                        artifact,
-                        workspace,
-                    )
-                    .await
-                }
-                Err(error) => Err(error),
-            };
-            let actual_result = result.as_ref().ok().cloned().unwrap_or(Value::Null);
-            let failure = result.err();
-            let mut receipt = json!({"id":receipt_id,"run_id":run_id,"session_id":session_id,"request_hash":hash,"action":action,"output_artifact_id":artifact["id"],"status":if failure.is_some(){"rejected"}else{"applied"},"error":failure.as_ref().map(|e|json!({"code":e.code,"message":e.message})),"created_at":now()});
-            self.store
-                .mutate(project, "action.receipted", None, |state| {
-                    receipt["source_command_ids"] = action
-                        .get("source_command_ids")
-                        .cloned()
-                        .unwrap_or_else(|| json!([]));
-                    receipt["result_refs"] = if failure.is_none() {
-                        json!(collaboration23::result_refs(
-                            &before_action,
-                            state,
-                            &actual_result
-                        ))
-                    } else {
-                        json!([])
-                    };
-                    receipt["result"] = actual_result.clone();
-                    if let Ok(old) = entity_mut(state, "action_receipts", &receipt_id) {
-                        *old = receipt.clone();
-                    } else {
-                        push(state, "action_receipts", receipt.clone());
-                    }
-                    Ok(receipt.clone())
-                })
-                .await?;
-            if let Some(error) = failure {
-                if matches!(
-                    error.code.as_str(),
-                    "STALE_CONTROL_EPOCH" | "PREMISE_MATERIAL_BLOCKED"
-                ) {
-                    return Err(error);
-                }
-                if error.code == "PREMISE_READ_REQUIRED" {
-                    read_requests.push(error.message);
-                } else {
-                    errors.push(format!("{}: {}", error.code, error.message));
-                }
-            }
-        }
-        if !errors.is_empty() {
-            Err(err("ACTION_REJECTED", errors.join("\n")))
-        } else if !read_requests.is_empty() {
-            Err(err("PREMISE_READ_REQUIRED", read_requests.join("\n")))
+            old.clone()
         } else {
-            self.store
-                .mutate(project, "planning.output_received", None, |state| {
-                    if entity(state, "runs", run_id).is_some_and(|r| !run_live(r) || r["result_state"] == "solved") {
-                        return Ok(json!({"staged":false,"run_id":run_id,"session_id":session_id,"source_artifact_id":artifact["id"],"completed_run":true}));
-                    }
-                    validate_action_capture(state, run_id, session_id, epoch, artifact)?;
-                    whiteboard24::stage(state, run_id, session_id, control, artifact, &self.config.model)
-                        .map(|staged| json!({"staged":staged,"run_id":run_id,"session_id":session_id,"source_artifact_id":artifact["id"],"batch":array(state,"planning_batches").iter().rev().find(|b|b["source_artifact_id"]==artifact["id"]&&b["session_id"]==session_id)}))
-                })
-                .await?;
-            Ok(())
+            let mut output = artifact.clone();
+            output["invocation_id"] = json!(key);
+            if output["control_artifact_id"].is_null() {
+                let a = self
+                    .store
+                    .put_artifact(
+                        project,
+                        &format!("output-control-{key}.json"),
+                        control.to_string().as_bytes(),
+                        "application/json",
+                    )
+                    .await?;
+                output["control_artifact_id"] = a["id"].clone();
+                output["control_sha256"] = a["sha256"].clone();
+            }
+            let mut payload = json!({"run_id":run_id,"session_id":session_id,"epoch":epoch,"output":output,"control":control,"model":self.config.model,"actions_only":true});
+            invocation_materials::prepare(self, project, &mut payload, workspace).await?;
+            invocation_commit::save(self, project, key, payload).await?
+        };
+        let result = invocation_commit::commit(self, project, &saved).await?;
+        if let Some(code) = result["error"]["code"].as_str() {
+            return Err(err(
+                code,
+                result["error"]["message"].as_str().unwrap_or_default(),
+            ));
         }
+        Ok(())
     }
 
-    #[allow(clippy::single_match_else)] // Lifecycle action arms remain adjacent to the managed action protocol.
+    #[cfg(test)]
+    #[allow(clippy::single_match_else)] // Legacy test setup supports actions without a completed model output.
     async fn apply_actions_inner(
         &self,
         project: &str,
@@ -2033,209 +1882,29 @@ impl V2Service {
         artifact: &Value,
         workspace: &Path,
     ) -> V2Result<Value> {
+        // Legacy fixture entry: no completed model output exists, so no invocation
+        // receipt is fabricated. Business rules are shared with real commits.
+        let mut payload = json!({"run_id":run_id,"session_id":session_id,"epoch":epoch,"control":control,"output":artifact,"model":self.config.model});
+        invocation_materials::prepare(self, project, &mut payload, workspace).await?;
         let mut results = Vec::new();
-        for action in array(control, "actions") {
-            if action["type"] == "record_finding" {
-                results.push(
-                    self.record_finding23(
-                        project, run_id, session_id, epoch, action, artifact, workspace,
-                    )
-                    .await?,
-                );
-                continue;
-            }
-            if matches!(
-                action["type"].as_str(),
-                Some("message_partner" | "continue_partner" | "close_partner")
-            ) {
-                let result = self
-                    .store
-                    .mutate(project, "research.checkpoint", None, |state| {
-                        validate_action_capture(state, run_id, session_id, epoch, artifact)?;
-                        let run = entity(state, "runs", run_id)
-                            .ok_or_else(|| err("NOT_FOUND", "运行不存在"))?;
-                        if !run_live(run) || run["control_epoch"] != epoch {
-                            return Ok(Value::Null);
-                        }
-                        match action["type"].as_str().unwrap_or_default() {
-                            "message_partner" => {
-                                enhancements::message_partner(state, action, session_id, run_id)
-                            }
-                            _ => {
-                                if action["type"] == "continue_partner" {
-                                    lab::ensure_partner_capacity(state, run_id, Some(session_id))?;
-                                }
-                                let s = entity_mut(state, "sessions", session_id)?;
-                                if s["role"] != "partner" {
-                                    return Err(err("INVALID_ROLE", "伙伴生命周期动作仅限伙伴"));
-                                }
-                                s["state"] = json!(if action["type"] == "close_partner" {
-                                    "closed"
-                                } else {
-                                    "idle"
-                                });
-                                revision(s);
-                                Ok(s.clone())
-                            }
-                        }
-                    })
-                    .await;
-                results.push(result?);
-                continue;
-            }
-            match action["type"].as_str().unwrap_or_default() {
-                "request_partner" => {
-                    let task = self.store.mutate(project,"task.queued",None,|state| {
-                        validate_action_capture(state,run_id,session_id,epoch,artifact)?;
-                    let run=entity(state,"runs",run_id).cloned().ok_or_else(||err("NOT_FOUND","运行不存在"))?;
-                    if !run_live(&run)||run["control_epoch"]!=epoch {return Ok(Value::Null);}
-                    let author=entity(state,"sessions",session_id).ok_or_else(||err("NOT_FOUND","作者不存在"))?;
-                    if author["role"]!="main" {return Err(err("INVALID_ROLE","伙伴不能递归派发"));}
-                    lab::ensure_partner_capacity(state,run_id,None)?;
-                    let focus=action["focus"].as_str().unwrap_or_default();if focus.trim().is_empty(){return Err(err("CONTROL_INVALID","研究焦点不能为空"));}
-                    let mut session=new_session(state,&run,"partner",Some(focus),&self.config.model);let task=json!({"id":id(),"run_id":run_id,"owner_session_id":session["id"],"kind":"research","focus":focus,"state":"queued","task_epoch":1,"deadline_at":run["deadline_at"],"revision":1});session["task_id"]=task["id"].clone();session["route_id"]=action["route_id"].clone();session["assignment_epoch"]=json!(1);push(state,"tasks",task.clone());push(state,"sessions",session);Ok(task)
-                }).await?;
-                    results.push(task);
-                }
-                "submit_candidate" => {
-                    let proof = if let Some(path) = action["proof_path"].as_str() {
-                        read_workspace_text(workspace, path).await?
+        for (index, action) in array(control, "actions").iter().enumerate() {
+            let result = self
+                .store
+                .mutate(project, "fixture.action", None, |state| {
+                    invocation_actions::apply_one(state, &payload, action, index)
+                })
+                .await?;
+            if result["ready"] == false {
+                return Err(err(
+                    if result["blocked"] == true {
+                        "PREMISE_MATERIAL_BLOCKED"
                     } else {
-                        action["proof"].as_str().unwrap_or_default().to_owned()
-                    };
-                    if proof.trim().is_empty() {
-                        return Err(err(
-                            "CONTROL_INVALID",
-                            "提交需要完整证明正文或有效 proof_path",
-                        ));
-                    }
-                    let proof_artifact = self
-                        .store
-                        .put_artifact(
-                            project,
-                            &format!("candidate-{}.md", id()),
-                            proof.as_bytes(),
-                            "text/markdown",
-                        )
-                        .await?;
-                    let submitted=self.store.mutate(project,"candidate.submitted",None,|state| {
-                        validate_action_capture(state,run_id,session_id,epoch,artifact)?;
-                        let run=entity(state,"runs",run_id).ok_or_else(||err("NOT_FOUND","运行不存在"))?;if !run_live(run)||run["control_epoch"]!=epoch {return Ok(Value::Null);}
-                        let premise_check=evidence22::submission_premises(state,action,session_id)?;
-                        if premise_check["ready"]!=true {return Ok(premise_check);}
-                        let declared_premises=premise_check["declared_premises"].clone();
-                        let mathematical_scope=proof_tree23::candidate_metadata(state,action,session_id)?;
-                        let dependencies=action.get("dependency_ids").or_else(||action.get("dependencies")).cloned().unwrap_or_else(||json!([]));
-                        if dependencies.as_array().is_none_or(|items|items.iter().any(|item|!item.is_string())) {return Err(err("CONTROL_INVALID","dependency_ids 必须是已有事实 ID 的字符串数组"));}
-                        let sources=action.get("source_artifact_ids").cloned().unwrap_or_else(||json!([]));
-                        if sources.as_array().is_none_or(|v|v.iter().any(|id|!id.is_string()||!array(state,"artifacts").iter().any(|a|a["id"]==*id))){return Err(err("MATERIAL_MISSING","引用材料必须是本项目已有artifact ID"));}
-                        let claim=action["exact_statement"].as_str().or_else(||action["claim"].as_str()).filter(|s|!s.trim().is_empty()).ok_or_else(||err("INVALID_CANDIDATE","候选陈述不能为空"))?;let snapshot_hash=digest(&json!({"claim":claim,"proof":proof_artifact["sha256"],"problem_version":state["problem_version"],"dependency_ids":dependencies,"source_artifact_ids":sources,"declared_premises":declared_premises,"mathematical_scope":mathematical_scope}).to_string());
-                        if let Some(old)=array(state,"candidates").iter().find(|c|c["run_id"]==run_id&&c["control_epoch"]==epoch&&c["snapshot_hash"]==snapshot_hash&&c["author_session_id"]==session_id).cloned() {
-                            let candidate=entity_mut(state,"candidates",old["id"].as_str().unwrap_or_default())?;
-                            if action["covers_goal"].is_boolean() {candidate["covers_goal"]=action["covers_goal"].clone();}
-                            if action["continue_while_reviewing"].is_boolean() {candidate["continue_while_reviewing"]=action["continue_while_reviewing"].clone();}
-                            revision(candidate);let candidate=candidate.clone();
-                            queue_review(state,&candidate,if old["covers_goal"]!=true&&candidate["covers_goal"]==true {"goal_coverage_update"}else{"candidate_resubmission"})?;
-                            return Ok(candidate);
-                        }
-                        let candidate_id=id();
-                        let previous=if let Some(repair)=action["repair_of"].as_str(){
-                            let old=entity(state,"candidates",repair).ok_or_else(||err("INVALID_CANDIDATE","repair_of 指向不存在的候选"))?;
-                            if old["run_id"]!=run_id||old["author_session_id"]!=session_id||old["problem_version"]!=state["problem_version"] {return Err(err("INVALID_CANDIDATE","修订候选必须属于同一作者、题目版本和运行"));}
-                            Some(old)
-                        }else{array(state,"candidates").iter().rev().find(|old|old["run_id"]==run_id&&old["author_session_id"]==session_id&&old["problem_version"]==state["problem_version"]&&old["claim"]==claim)};
-                        let lineage=previous.map_or_else(||json!(candidate_id),|old|old.get("lineage_id").unwrap_or(&old["id"]).clone());
-                        let route_id=entity(state,"sessions",session_id).map_or(Value::Null,|s|s["route_id"].clone());
-                        let candidate=json!({"id":candidate_id,"route_id":route_id,"lineage_id":lineage,"repair_of":previous.map(|old|old["id"].clone()),"run_id":run_id,"author_session_id":session_id,"problem_version":state["problem_version"],"control_epoch":epoch,"claim":claim,"exact_statement":claim,"math_node_ref":mathematical_scope["math_node_ref"],"goal_refs":mathematical_scope["goal_refs"],"problem_context":mathematical_scope["problem_context"],"declared_premises":declared_premises,"proof_artifact_id":proof_artifact["id"],"snapshot_hash":snapshot_hash,"status":"submitted","covers_goal":action["covers_goal"]==true,"continue_while_reviewing":action["continue_while_reviewing"]==true,"dependency_ids":dependencies,"source_artifact_ids":sources,"verification_engine":"rethlas-adapted/2.2.0","revision":1,"created_at":now()});
-                        push(state,"candidates",candidate.clone());proof_tree23::record_candidate(state,&candidate)?;queue_review(state,&candidate,"candidate_submission")?;Ok(candidate)
-                    }).await?;
-                    if submitted["ready"] == false {
-                        return Err(err(
-                            if submitted["blocked"] == true {
-                                "PREMISE_MATERIAL_BLOCKED"
-                            } else {
-                                "PREMISE_READ_REQUIRED"
-                            },
-                            submitted.to_string(),
-                        ));
-                    }
-                    if let Some(source) = submitted["proof_artifact_id"].as_str() {
-                        self.store
-                            .export_artifact(
-                                project,
-                                source,
-                                "研究记录",
-                                &format!(
-                                    "候选证明-{}.md",
-                                    submitted["id"].as_str().unwrap_or_default()
-                                ),
-                            )
-                            .await?;
-                    }
-                    results.push(submitted);
-                }
-                "command_response" => {
-                    let changed = self
-                        .store
-                        .mutate(project, "command.completed", None, |state| {
-                            validate_action_capture(state, run_id, session_id, epoch, artifact)?;
-                            if !entity(state, "runs", run_id)
-                                .is_some_and(|run| run_live(run) && run["control_epoch"] == epoch)
-                            {
-                                return Ok(Value::Null);
-                            }
-                            collaboration23::command_response(
-                                state, run_id, session_id, action, artifact,
-                            )
-                        })
-                        .await?;
-                    results.push(changed);
-                }
-                "wait_for_user" => {
-                    let question = self
-                        .store
-                        .mutate(project, "run.waiting_human", None, |state| {
-                            validate_action_capture(state, run_id, session_id, epoch, artifact)?;
-                            if !entity(state, "sessions", session_id)
-                                .is_some_and(|s| s["role"] == "main")
-                            {
-                                return Err(err(
-                                    "INVALID_ROLE",
-                                    "伙伴不能暂停整个研究；请将缺失定义反馈领研猫",
-                                ));
-                            }
-                            collaboration23::register_question(
-                                state, run_id, session_id, action, artifact,
-                            )
-                        })
-                        .await?;
-                    results.push(question);
-                }
-                "finish" if action["reason"] == "unresolved" => {
-                    let state = self.store.read(project).await?;
-                    validate_action_capture(&state, run_id, session_id, epoch, artifact)?;
-                    if entity(&state, "sessions", session_id).is_some_and(|s| s["role"] == "main")
-                        && entity(&state, "runs", run_id)
-                            .is_some_and(|r| r["limits"]["allow_early_unresolved"] == true)
-                    {
-                        self.finish(
-                            project,
-                            run_id,
-                            "unresolved",
-                            action["summary"].as_str().map(str::to_owned),
-                        )
-                        .await?;
-                    } else {
-                        self.store.mutate(project,"research.continues",None,|s|{push(s,"memories",json!({"id":id(),"run_id":run_id,"kind":"continuation","text":"当前未解决不自动结束运行。保留卡点并继续有价值的数学工作；必要材料缺失由领研猫明确提问。","problem_version":s["problem_version"],"created_at":now()}));Ok(Value::Null)}).await?;
-                    }
-                }
-                _ => {
-                    return Err(err(
-                        "CONTROL_INVALID",
-                        format!("未知控制动作：{}", action["type"]),
-                    ));
-                }
+                        "PREMISE_READ_REQUIRED"
+                    },
+                    result.to_string(),
+                ));
             }
+            results.push(result);
         }
         Ok(json!(results))
     }
@@ -2248,15 +1917,24 @@ impl V2Service {
         control: &Value,
         artifact: &Value,
     ) -> V2Result<()> {
-        let receipt = self
-            .store
-            .put_artifact(
-                project,
-                &format!("verification-{session_id}.json"),
-                control.to_string().as_bytes(),
-                "application/json",
-            )
-            .await?;
+        let state = self.store.read(project).await?;
+        let frozen = array(&state, "invocation_records")
+            .iter()
+            .find(|e| e["payload"]["output"]["id"] == artifact["id"])
+            .map(|e| e["payload"]["review_report_artifact"].clone())
+            .filter(Value::is_object);
+        let receipt = if let Some(frozen) = frozen {
+            frozen
+        } else {
+            self.store
+                .put_artifact(
+                    project,
+                    &format!("verification-{session_id}.json"),
+                    control.to_string().as_bytes(),
+                    "application/json",
+                )
+                .await?
+        };
         self.store
             .export_artifact(
                 project,
@@ -2266,12 +1944,15 @@ impl V2Service {
             )
             .await?;
         let result=self.store.mutate(project,"review.completed",None,|state|{
+            action_policy::authorize_session_action(state,session_id,&json!({"type":"verification_report"}))?;
+            if !artifact["execution_capture"].is_null() && !lab::execution_valid(state,session_id,&artifact["execution_capture"]) { return Ok(json!({"stale":true})); }
             let session=entity(state,"sessions",session_id).cloned().ok_or_else(||err("NOT_FOUND","审查会话不存在"))?;
             if !execution_current(state,run_id,session["control_epoch"].as_u64().unwrap_or(0),session_id,None)||session["problem_version"]!=state["problem_version"] {return Ok(json!({"stale":true}));}
             let candidate_id=session["candidate_id"].as_str().unwrap_or_default();
             let report=control.get("review").cloned().unwrap_or(Value::Null);
             let verdict=report["verdict"].as_str().filter(|v|["accepted","changes_requested","rejected","inconclusive"].contains(v)).unwrap_or("inconclusive");
             let review_id=session["review_id"].as_str().unwrap_or_default();
+            if entity(state,"reviews",review_id).is_some_and(|r|r["state"]=="completed" && r["artifact_id"]==artifact["id"]) { return Ok(json!({"candidate_id":candidate_id,"verdict":verdict,"goal_coverage":report["goal_coverage"]==true && session["candidate_snapshot"]["covers_goal"]==true})); }
             let review=entity_mut(state,"reviews",review_id)?;review["state"]=json!("completed");review["verdict"]=json!(verdict);review["issues"]=report.get("issues").cloned().unwrap_or_else(||json!(["审查未提供完整结构化回执"]));review["goal_coverage"]=json!(report["goal_coverage"]==true && session["candidate_snapshot"]["covers_goal"]==true);review["artifact_id"]=artifact["id"].clone();review["report_artifact_id"]=receipt["id"].clone();review["report_validated"]=report["report_validated"].clone();review["engine"]=report["engine"].clone();review["raw_verification"]=control["raw_verification"].clone();revision(review);
             let candidate=entity_mut(state,"candidates",candidate_id)?;if verdict!="accepted" {candidate["status"]=json!(if verdict=="rejected" {"rejected"}else{"changes_requested"});}
             if matches!(verdict,"rejected"|"changes_requested") {enhancements::invalidate_candidate_facts(state,candidate_id);refresh_result_states(state);}
@@ -2297,7 +1978,24 @@ impl V2Service {
         }
         if result["verdict"] == "accepted" {
             let candidate_id = result["candidate_id"].as_str().unwrap_or_default();
-            if let Ok(fact) = self.store.admit_candidate(project, candidate_id).await {
+            let admitted = self.store.admit_candidate(project, candidate_id).await;
+            if let Err(error) = &admitted
+                && !matches!(
+                    error.code.as_str(),
+                    "NOT_FOUND"
+                        | "STALE_PROBLEM_VERSION"
+                        | "RUN_NOT_ACTIVE"
+                        | "STALE_CONTROL_EPOCH"
+                        | "INVALID_CANDIDATE"
+                        | "REVIEW_DISPUTED"
+                        | "REVIEW_REQUIRED"
+                        | "REVIEW_PENDING"
+                        | "DEPENDENCY_UNTRUSTED"
+                )
+            {
+                return Err(err(&error.code, &error.message));
+            }
+            if let Ok(fact) = admitted {
                 let state = self.store.read(project).await?;
                 let candidate = entity(&state, "candidates", candidate_id).unwrap_or(&Value::Null);
                 if candidate["covers_goal"] == true
@@ -2609,12 +2307,26 @@ fn queue_review(state: &mut Value, candidate: &Value, trigger: &str) -> V2Result
     session["route_id"] = candidate["route_id"].clone();
     let review = json!({"id":review_id,"run_id":run_id,"candidate_id":candidate["id"],"reviewer_session_id":session["id"],"snapshot_hash":candidate["snapshot_hash"],"state":"queued","verdict":null,"issues":[],"goal_coverage":false,"covers_goal_required":candidate["covers_goal"]==true,"trigger":trigger,"revision":1});
     push(state, "reviews", review);
+    let sid = session["id"].as_str().unwrap_or_default().to_owned();
     push(state, "sessions", session);
+    task_contracts::ensure_session_contract(state, &sid)?;
     Ok(())
 }
 
-#[allow(clippy::format_push_string)]
 fn build_prompt(prepared: &Value, role: &str, control_path: &Path) -> String {
+    let body = build_prompt_body(prepared, role, control_path);
+    if role == "reviewer" {
+        format!(
+            "本轮宿主任务契约（仅定义工作与输入，不认证结论）：{}\n{body}",
+            prepared["lab"]["task_contract"]
+        )
+    } else {
+        body
+    }
+}
+
+#[allow(clippy::format_push_string)]
+fn build_prompt_body(prepared: &Value, role: &str, control_path: &Path) -> String {
     let session = &prepared["session"];
     if matches!(role, "advisor" | "memory" | "display") {
         return format!(
@@ -2828,6 +2540,7 @@ mod tests {
         Solve,
         Uncertain,
         Partner,
+        Harness,
     }
     struct FakeBackend {
         mode: FakeMode,
@@ -2878,13 +2591,31 @@ mod tests {
                 ));
             }
             let control = match self.mode {
+                FakeMode::Harness
+                    if request.binding.role == "main"
+                        && request.binding.native_session_id.is_none() =>
+                {
+                    json!({"actions":[{"type":"request_partner","focus":"independent lemma"}],"phase_result":{"next_phase":"waiting","reason":"await partner"}})
+                }
+                FakeMode::Harness if request.binding.role == "main" => {
+                    json!({"actions":[],"phase_result":{"next_phase":"waiting","reason":"await partner review"}})
+                }
+                FakeMode::Harness
+                    if request.binding.role == "partner"
+                        && request.binding.native_session_id.is_none() =>
+                {
+                    json!({"actions":[{"type":"submit_candidate","claim":"1 + 1 = 2","proof":"PROOF-FIXTURE: 1 + 1 = 2 by definition.","covers_goal":false,"declared_premises":[]}],"partner_continuation":{"decision":"wait","reason":"await independent review"}})
+                }
+                FakeMode::Harness if request.binding.role == "partner" => {
+                    json!({"actions":[],"partner_continuation":{"decision":"complete","reason":"review received"}})
+                }
                 FakeMode::Partner
                     if request.binding.role == "main"
                         && request.binding.native_session_id.is_none() =>
                 {
                     json!({"actions":[{"type":"request_partner","focus":"independent lemma"}]})
                 }
-                FakeMode::Solve if request.binding.role == "reviewer" => {
+                FakeMode::Solve | FakeMode::Harness if request.binding.role == "reviewer" => {
                     tokio::time::sleep(Duration::from_millis(500)).await;
                     assert!(request.prompt.contains("PROOF-FIXTURE: 1 + 1 = 2"));
                     let packet: Value = serde_json::from_slice(
@@ -2973,6 +2704,38 @@ mod tests {
         assert!(requests[1].binding.native_session_id.is_some());
         assert!(state["usage"][0]["cached_input_tokens"].is_null());
         assert!(state["usage"][0]["cost"].is_null());
+        assert!(state["sessions"][0]["context_delivery"].is_object());
+        for (index, request) in requests.iter().enumerate() {
+            let (_, bytes) = service
+                .store
+                .read_artifact(
+                    &project,
+                    state["usage"][index]["input_manifest_id"].as_str().unwrap(),
+                )
+                .await
+                .unwrap();
+            let manifest: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(manifest["prompt_sha256"], digest(&request.prompt));
+            assert_eq!(manifest["mode"], if index == 0 { "full" } else { "delta" });
+            let (_, context) = service
+                .store
+                .read_artifact(
+                    &project,
+                    manifest["tool_context_artifact_id"].as_str().unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                manifest["tool_context_sha256"],
+                digest(std::str::from_utf8(&context).unwrap())
+            );
+            let (_, prompt) = service
+                .store
+                .read_artifact(&project, manifest["prompt_artifact_id"].as_str().unwrap())
+                .await
+                .unwrap();
+            assert_eq!(prompt, request.prompt.as_bytes());
+        }
         assert!(Path::new(state["reports"][0]["path"].as_str().unwrap()).is_file());
         service.shutdown().await.unwrap();
     }
@@ -3127,7 +2890,12 @@ mod tests {
             )
             .await
             .unwrap();
-        until(&service, &project, |p| p["runs"][0]["state"] == "paused").await;
+        until(&service, &project, |p| {
+            p["runs"][0]["state"] == "pausing"
+                && p["runs"][0]["outstanding_cancellation"] == true
+                && array(p, "usage").iter().any(|u| u["state"] == "unknown")
+        })
+        .await;
         let result = service
             .command(
                 &project,
@@ -3138,6 +2906,191 @@ mod tests {
         assert_eq!(result.unwrap_err().code, "DELIVERY_UNCERTAIN");
         assert_eq!(backend.calls.load(Ordering::SeqCst), 1);
         service.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn harness_public_invocation_event_keeps_private_input_out_of_journal() {
+        let (_temp, service, backend, project) = setup(FakeMode::Block).await;
+        service
+            .store
+            .mutate(&project, "fixture.memory", None, |s| {
+                push(
+                    s,
+                    "memories",
+                    json!({"id":"private","text":"PRIVATE-HARNESS-MEMORY","problem_version":1}),
+                );
+                Ok(Value::Null)
+            })
+            .await
+            .unwrap();
+        service
+            .start_run(
+                &project,
+                json!({"start_authorized":true,"duration_seconds":60}),
+                "private-event",
+            )
+            .await
+            .unwrap();
+        until(&service, &project, |s| {
+            array(s, "usage")
+                .iter()
+                .any(|u| u["dispatch_started"] == true)
+        })
+        .await;
+        let events = service.store.events(&project, 0).await.unwrap();
+        let started = events
+            .iter()
+            .find(|e| e["type"] == "invocation.started")
+            .unwrap();
+        assert!(
+            !started["payload"]
+                .to_string()
+                .contains("PRIVATE-HARNESS-MEMORY")
+        );
+        assert!(started["payload"]["memories"].is_null());
+        assert!(started["payload"]["session"].is_null());
+        until(&service, &project, |_| {
+            backend.calls.load(Ordering::SeqCst) > 0
+        })
+        .await;
+        assert!(
+            backend.requests.lock().await[0]
+                .prompt
+                .contains("PRIVATE-HARNESS-MEMORY")
+        );
+        service.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn harness_end_to_end_partner_fact_and_author_continuation() {
+        let (_temp, service, backend, project) = setup(FakeMode::Harness).await;
+        let run=service.start_run(&project,json!({"start_authorized":true,"mode":"delegated","duration_seconds":60,"limits":{"max_invocations":20}}),"harness-chain").await.unwrap();
+        let result = until_harness_chain(&service, &project, |s| {
+            !array(s, "facts").is_empty()
+                && array(s, "sessions").iter().any(|v| {
+                    v["role"] == "partner"
+                        && v["state"] == "closed"
+                        && v["turns_completed"].as_u64().unwrap_or(0) >= 2
+                })
+        })
+        .await;
+        let fact = &result["facts"][0];
+        let candidate = entity(
+            &result,
+            "candidates",
+            fact["candidate_id"].as_str().unwrap(),
+        )
+        .unwrap();
+        let author = entity(
+            &result,
+            "sessions",
+            candidate["author_session_id"].as_str().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(author["role"], "partner");
+        assert_eq!(fact["assurance"], "model_reviewed");
+        assert_eq!(result["runs"][0]["state"], "running");
+        let calls = backend.requests.lock().await;
+        assert!(
+            calls
+                .iter()
+                .any(|r| r.binding.role == "reviewer" && r.prompt.contains("PROOF-FIXTURE"))
+        );
+        assert!(
+            calls
+                .iter()
+                .filter(|r| r.binding.role == "partner")
+                .nth(1)
+                .unwrap()
+                .binding
+                .native_session_id
+                .is_some()
+        );
+        drop(calls);
+        for usage in array(&result, "usage")
+            .iter()
+            .filter(|u| u["state"] == "succeeded")
+        {
+            assert!(usage["task_contract_ref"].is_object());
+            assert!(usage["input_manifest_id"].is_string());
+            let saved =
+                entity(&result, "invocation_records", usage["id"].as_str().unwrap()).unwrap();
+            assert_eq!(saved["status"], "committed");
+            assert_eq!(saved["payload"]["manifest_ref"], usage["input_manifest_id"]);
+            let (_, bytes) = service
+                .store
+                .read_artifact(&project, usage["input_manifest_id"].as_str().unwrap())
+                .await
+                .unwrap();
+            let manifest: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(manifest["contract_ref"], usage["task_contract_ref"]);
+        }
+        assert!(
+            array(&result, "action_receipts")
+                .iter()
+                .any(|r| r["action"]["type"] == "submit_candidate"
+                    && r["status"] == "applied"
+                    && r["result"]["id"] == candidate["id"])
+        );
+        service
+            .finish(&project, run["id"].as_str().unwrap(), "user_stop", None)
+            .await
+            .unwrap();
+        service.shutdown().await.unwrap();
+        let before = service.store.read(&project).await.unwrap();
+        let events = service.store.events(&project, 0).await.unwrap();
+        let count = backend.calls.load(Ordering::SeqCst);
+        let reviewer = array(&before, "invocation_records")
+            .iter()
+            .find(|r| r["payload"]["prepared"]["session"]["role"] == "reviewer")
+            .unwrap();
+        let author_second = array(&before, "usage")
+            .iter()
+            .filter(|u| u["session_id"] == author["id"])
+            .nth(1)
+            .unwrap();
+        let review_commit = events
+            .iter()
+            .find(|e| {
+                e["type"] == "invocation.committed"
+                    && e["payload"]["invocation_id"] == reviewer["id"]
+            })
+            .unwrap();
+        let author_restart = events
+            .iter()
+            .find(|e| {
+                e["type"] == "invocation.started"
+                    && e["payload"]["invocation_id"] == author_second["id"]
+            })
+            .unwrap();
+        assert!(review_commit["seq"].as_u64().unwrap() < author_restart["seq"].as_u64().unwrap());
+        for saved in array(&before, "invocation_records") {
+            invocation_commit::commit(&service, &project, saved)
+                .await
+                .unwrap();
+        }
+        assert_eq!(service.store.read(&project).await.unwrap(), before);
+        assert_eq!(service.store.events(&project, 0).await.unwrap(), events);
+        assert_eq!(backend.calls.load(Ordering::SeqCst), count);
+    }
+
+    async fn until_harness_chain(
+        service: &V2Service,
+        project: &str,
+        predicate: impl Fn(&Value) -> bool,
+    ) -> Value {
+        for _ in 0..120 {
+            let s = service.store.read(project).await.unwrap();
+            if predicate(&s) {
+                return s;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let s = service.store.read(project).await.unwrap();
+        panic!(
+            "chain did not settle: {}",
+            json!({"runs":s["runs"],"sessions":s["sessions"],"candidates":s["candidates"],"reviews":s["reviews"],"receipts":s["action_receipts"],"usage":s["usage"]})
+        );
     }
     #[tokio::test]
     async fn explicit_authorization_and_strict_unsupported_cost_are_enforced() {
@@ -3280,7 +3233,10 @@ mod tests {
             );
         }
         assert_eq!(backend.calls.load(Ordering::SeqCst), 0);
-        assert!(array(&service.store.read(&project).await.unwrap(), "runs").is_empty());
+        assert_eq!(
+            array(&service.store.read(&project).await.unwrap(), "runs").len(),
+            0
+        );
     }
     #[tokio::test]
     async fn malformed_or_unsupported_limits_never_start_a_backend() {
@@ -3329,7 +3285,10 @@ mod tests {
                 .is_err()
         );
         assert_eq!(backend.calls.load(Ordering::SeqCst), 0);
-        assert!(array(&service.store.read(&project).await.unwrap(), "runs").is_empty());
+        assert_eq!(
+            array(&service.store.read(&project).await.unwrap(), "runs").len(),
+            0
+        );
     }
     #[tokio::test]
     async fn observed_token_budget_stops_new_calls_without_inventing_cost() {
@@ -3460,7 +3419,12 @@ mod tests {
             )
             .await
             .unwrap();
-        let paused = until(&service, &project, |p| p["runs"][0]["state"] == "paused").await;
+        let paused = until(&service, &project, |p| {
+            p["runs"][0]["state"] == "pausing"
+                && p["runs"][0]["outstanding_cancellation"] == true
+                && array(p, "usage").iter().any(|u| u["state"] == "unknown")
+        })
+        .await;
         service
             .command(
                 &project,
@@ -3547,7 +3511,7 @@ mod tests {
         assert_eq!(state["result_state"], "unresolved");
         assert_eq!(state["result_problem_version"], 2);
         assert_eq!(state["runs"][0]["result_state"], "reviewed_solution");
-        assert!(array(&state, "result_fact_ids").is_empty());
+        assert_eq!(array(&state, "result_fact_ids").len(), 0);
     }
     #[test]
     fn challenge_does_not_erase_another_independent_valid_goal_proof() {

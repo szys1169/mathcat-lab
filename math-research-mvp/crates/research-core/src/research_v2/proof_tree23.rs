@@ -3,10 +3,9 @@
 use super::{V2Service, array, digest, entity, err, id, now, push};
 use research_storage::research_v2::V2Result;
 use serde_json::{Value, json};
-use std::{
-    collections::{HashMap, HashSet},
-    path::Path,
-};
+use std::collections::{HashMap, HashSet};
+#[cfg(test)]
+use std::path::Path;
 
 fn exact(value: &Value) -> &str {
     value["exact_statement"]
@@ -73,10 +72,10 @@ pub(super) fn sync_problem_spec(state: &mut Value) {
     next["normalization_state"] = spec["normalization_state"].clone();
     next["mathematical_equivalence"] = spec["mathematical_equivalence"].clone();
     next["updated_at"] = spec["updated_at"].clone();
-    if let Some(nodes) = state["nodes"].as_array_mut() {
-        if let Some(node) = nodes.iter_mut().find(|node| node["id"] == next["id"]) {
-            *node = next;
-        }
+    if let Some(nodes) = state["nodes"].as_array_mut()
+        && let Some(node) = nodes.iter_mut().find(|node| node["id"] == next["id"])
+    {
+        *node = next;
     }
 }
 
@@ -96,7 +95,7 @@ fn reference(kind: &str, value: &Value) -> Value {
         "problem_version":value["problem_version"]})
 }
 
-fn resolve_ref(state: &Value, input: &Value) -> V2Result<Value> {
+pub(super) fn resolve_ref(state: &Value, input: &Value) -> V2Result<Value> {
     let kind = input["kind"]
         .as_str()
         .ok_or_else(|| err("INVALID_MATH_REF", "需要引用类型"))?;
@@ -135,6 +134,11 @@ fn resolve_ref(state: &Value, input: &Value) -> V2Result<Value> {
 }
 
 fn researcher(state: &Value, run: &str, session: &str) -> V2Result<()> {
+    super::action_policy::authorize_session_action(
+        state,
+        session,
+        &json!({"type":"record_finding"}),
+    )?;
     let actor =
         entity(state, "sessions", session).ok_or_else(|| err("NOT_FOUND", "研究会话不存在"))?;
     if !matches!(actor["role"].as_str(), Some("main" | "partner"))
@@ -148,6 +152,7 @@ fn researcher(state: &Value, run: &str, session: &str) -> V2Result<()> {
 
 impl V2Service {
     /// Freeze workspace drafts before committing the node and its versioned refs.
+    #[cfg(test)]
     pub(super) async fn record_finding23(
         &self,
         project: &str,
@@ -279,6 +284,19 @@ fn record_finding_relations(
     Ok(())
 }
 
+pub(super) fn apply_frozen_finding(
+    state: &mut Value,
+    run: &str,
+    session: &str,
+    action: &Value,
+    snapshot: &Value,
+) -> V2Result<Value> {
+    researcher(state, run, session)?;
+    let node = super::enhancements::record_finding(state, action, session, snapshot, run)?;
+    record_finding_relations(state, &node, action, session)?;
+    Ok(node)
+}
+
 /// Only proposed research relations are writable by researchers. Checked use is
 /// a read projection of a matching independent accepted review, never an action.
 pub(super) fn apply_action(
@@ -295,6 +313,7 @@ pub(super) fn apply_action(
     if !matches!(kind, "record_goal" | "record_relation") {
         return Ok(None);
     }
+    super::action_policy::authorize_session_action(state, session, action)?;
     researcher(state, run, session)?;
     if kind == "record_goal" {
         if entity(state, "sessions", session).is_none_or(|s| s["role"] != "main") {
@@ -403,17 +422,17 @@ pub(super) fn candidate_metadata(state: &Value, action: &Value, _session: &str) 
         goals.push(json!({"ref":target,"relation":relation}));
     }
     // Legacy covers_goal remains supported, but is now pinned to this exact root.
-    if action["covers_goal"] == true {
-        if let Some(root) = array(state, "nodes").iter().find(|n| {
+    if action["covers_goal"] == true
+        && let Some(root) = array(state, "nodes").iter().find(|n| {
             n["node_type"] == "problem" && n["problem_version"] == state["problem_version"]
-        }) {
-            let root_ref = reference("node", root);
-            if !goals
-                .iter()
-                .any(|g| g["ref"] == root_ref && g["relation"] == "covers")
-            {
-                goals.push(json!({"ref":root_ref,"relation":"covers"}));
-            }
+        })
+    {
+        let root_ref = reference("node", root);
+        if !goals
+            .iter()
+            .any(|g| g["ref"] == root_ref && g["relation"] == "covers")
+        {
+            goals.push(json!({"ref":root_ref,"relation":"covers"}));
         }
     }
     Ok(
@@ -668,25 +687,23 @@ pub(super) fn project_tree(state: &Value) -> Value {
         .cloned()
         .collect();
     for edge in &mut edges {
-        if edge["status"] == "declared" && edge["relation"] == "dependency" {
-            if let Some(candidate) = entity(
+        if edge["status"] == "declared"
+            && edge["relation"] == "dependency"
+            && let Some(candidate) = entity(
                 state,
                 "candidates",
                 edge["proof_ref"]["id"].as_str().unwrap_or_default(),
-            ) {
-                if let Some(review) = checked_review(state, candidate) {
-                    if edge["proof_ref"]["snapshot_hash"] == candidate["snapshot_hash"]
-                        && array(
-                            &review["raw_verification"]["verification_report"],
-                            "checked_premise_ids",
-                        )
-                        .contains(&edge["premise_id"])
-                    {
-                        edge["status"] = json!("checked");
-                        edge["review_id"] = review["id"].clone();
-                    }
-                }
-            }
+            )
+            && let Some(review) = checked_review(state, candidate)
+            && edge["proof_ref"]["snapshot_hash"] == candidate["snapshot_hash"]
+            && array(
+                &review["raw_verification"]["verification_report"],
+                "checked_premise_ids",
+            )
+            .contains(&edge["premise_id"])
+        {
+            edge["status"] = json!("checked");
+            edge["review_id"] = review["id"].clone();
         }
         for side in ["from", "to"] {
             let r = &edge[side];
@@ -805,10 +822,10 @@ fn mark_cycles(edges: &mut [Value], warnings: &mut Vec<Value>) {
                 warnings.push(json!({"code":"POTENTIAL_DEPENDENCY_CYCLE","edge_id":edge["id"],"message":"存在回路；不能把该回路当作完整证明路径，需按所选备选证明核对"}));
                 break;
             }
-            if seen.insert(key.clone()) {
-                if let Some(children) = graph.get(&key) {
-                    pending.extend(children.iter().cloned());
-                }
+            if seen.insert(key.clone())
+                && let Some(children) = graph.get(&key)
+            {
+                pending.extend(children.iter().cloned());
             }
         }
     }

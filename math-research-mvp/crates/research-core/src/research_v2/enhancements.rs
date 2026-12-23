@@ -103,23 +103,42 @@ async fn write_session_file(root: &Path, file: &Path, text: &str) -> V2Result<()
             ));
         }
     }
-    if let Ok(meta) = tokio::fs::symlink_metadata(file).await {
-        if meta.file_type().is_symlink() || !tokio::fs::canonicalize(file).await?.starts_with(&root)
-        {
-            return Err(err("WORKSPACE_DENIED", "Refusing linked session output"));
-        }
+    if let Ok(meta) = tokio::fs::symlink_metadata(file).await
+        && (meta.file_type().is_symlink()
+            || !tokio::fs::canonicalize(file).await?.starts_with(&root))
+    {
+        return Err(err("WORKSPACE_DENIED", "Refusing linked session output"));
     }
     tokio::fs::write(file, text).await?;
     Ok(())
 }
 
-#[allow(clippy::items_after_statements)]
+pub(super) async fn deploy_manifest(workspace: &Path, manifest: &Value) -> V2Result<()> {
+    write_session_file(
+        workspace,
+        &workspace.join(".mathcat-input-manifest.json"),
+        &manifest.to_string(),
+    )
+    .await
+}
+
+#[cfg(test)]
 pub(super) async fn proof_packet(
     store: &V2Store,
     project: &str,
     session: &Value,
 ) -> V2Result<Value> {
     let state = store.read(project).await?;
+    proof_packet_at(store, project, session, &state).await
+}
+
+#[allow(clippy::items_after_statements)]
+pub(super) async fn proof_packet_at(
+    store: &V2Store,
+    project: &str,
+    session: &Value,
+    state: &Value,
+) -> V2Result<Value> {
     let candidate = &session["candidate_snapshot"];
     let mut missing = Vec::new();
     let mut dependencies = Vec::new();
@@ -135,7 +154,7 @@ pub(super) async fn proof_packet(
             missing.push("Dependency closure exceeds 1000 entries; not silently truncated".into());
             break;
         }
-        let Some(fact) = entity(&state, "facts", &key) else {
+        let Some(fact) = entity(state, "facts", &key) else {
             missing.push(format!("Missing dependency {key}"));
             continue;
         };
@@ -161,13 +180,12 @@ pub(super) async fn proof_packet(
                     ));
                 }
             }
-            if let Some(statement) = pin["statement"].as_str() {
-                if fact["claim"]
+            if let Some(statement) = pin["statement"].as_str()
+                && fact["claim"]
                     .as_str()
                     .is_some_and(|claim| claim != statement)
-                {
-                    missing.push(format!("Frozen dependency {key}: exact statement changed"));
-                }
+            {
+                missing.push(format!("Frozen dependency {key}: exact statement changed"));
             }
         }
         let children = array(fact, "dependency_ids").to_vec();
@@ -232,7 +250,7 @@ pub(super) async fn proof_packet(
             Err(_) => missing.push(format!("Missing/corrupt source {key}")),
         }
     }
-    let problem_context = super::problem_context::for_candidate(&state, candidate);
+    let problem_context = super::problem_context::for_candidate(state, candidate);
     let mut problem_sources = Vec::new();
     if problem_context["source_selection_pending"] == true {
         missing.push("Problem input sources were ambiguous when this candidate was frozen; explicit target-source selection is required.".into());
@@ -271,7 +289,7 @@ pub(super) async fn proof_packet(
             missing.push("Circular repair lineage".into());
             break;
         }
-        for review in array(&state, "reviews").iter().filter(|r| {
+        for review in array(state, "reviews").iter().filter(|r| {
             r["candidate_id"] == key
                 && r["state"] == "completed"
                 && matches!(
@@ -283,7 +301,7 @@ pub(super) async fn proof_packet(
                 obligations.push(json!({"id":format!("{}:{i}",review["id"].as_str().unwrap_or_default()),"issue":issue}));
             }
         }
-        previous = entity(&state, "candidates", key).and_then(|c| c["repair_of"].as_str());
+        previous = entity(state, "candidates", key).and_then(|c| c["repair_of"].as_str());
     }
     let (_, bytes) = store
         .read_artifact(
@@ -424,6 +442,11 @@ pub(super) fn message_partner(
     author: &str,
     run_id: &str,
 ) -> V2Result<Value> {
+    super::action_policy::authorize_session_action(
+        state,
+        author,
+        &json!({"type":"message_partner"}),
+    )?;
     let target = action["session_id"]
         .as_str()
         .ok_or_else(|| err("INVALID_TARGET", "需要伙伴猫会话ID"))?;
@@ -654,7 +677,7 @@ mod tests {
         let packet = proof_packet(&store, project, &session).await.unwrap();
         assert_eq!(packet["dependencies"][0]["proof"], "FULL PROOF TEXT");
         assert_eq!(packet["repair_obligations"][0]["id"], "rev:0");
-        assert!(array(&packet, "unresolved_materials").is_empty());
+        assert_eq!((array(&packet, "unresolved_materials")).len(), 0);
         store
             .mutate(project, "dependency.challenged", None, |s| {
                 s["facts"][0]["validity"] = json!("challenged");
@@ -662,12 +685,13 @@ mod tests {
             })
             .await
             .unwrap();
-        assert!(
-            !array(
+        assert_ne!(
+            array(
                 &proof_packet(&store, project, &session).await.unwrap(),
                 "unresolved_materials"
             )
-            .is_empty()
+            .len(),
+            0
         );
     }
 }

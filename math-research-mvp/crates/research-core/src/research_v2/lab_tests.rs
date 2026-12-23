@@ -472,7 +472,9 @@ fn normal_messages_wait_for_natural_boundary_and_ack_only_captured_ids() {
     tick_at(&mut state, "r", &None, START).unwrap();
     assert_eq!(state["sessions"][0]["phase"], "research");
     state["sessions"][0]["invocation_in_flight"] = json!(false);
-    let prepared = prepare_turn_at(&mut state, "r", "main", START).unwrap();
+    let matured =
+        (DateTime::parse_from_rfc3339(START).unwrap() + Duration::seconds(2)).to_rfc3339();
+    let prepared = prepare_turn_at(&mut state, "r", "main", &matured).unwrap();
     assert_eq!(prepared["phase"], "coordination");
     assert_eq!(prepared["message_ids"], json!(["m1"]));
     push(
@@ -623,15 +625,18 @@ fn memory_exact_sources_keep_frozen_node_and_artifact_versions() {
     state["nodes"] = json!([{"id":"node","author":"main","body":"original statement under assumption A","revision":1,"sha256":"node-v1-hash","body_artifact_id":"source-artifact"}]);
     state["artifacts"] = json!([{"id":"source-artifact","revision":1,"sha256":"artifact-v1-hash"}]);
     let run = state["runs"][0].clone();
-    assert!(background_session(
-        &mut state,
-        &run,
-        "memory",
-        &None,
-        &["node".into(), "source-artifact".into()],
-        "source_events",
-        START,
-    ));
+    assert!(
+        background_session(
+            &mut state,
+            &run,
+            "memory",
+            &None,
+            &["node".into(), "source-artifact".into()],
+            "source_events",
+            START,
+        )
+        .unwrap()
+    );
     let session_id = state["background_jobs"][0]["session_id"]
         .as_str()
         .unwrap()

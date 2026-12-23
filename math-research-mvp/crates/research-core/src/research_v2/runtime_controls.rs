@@ -13,6 +13,7 @@ pub(super) fn feedback_action(
     if action["type"] != "send_feedback" {
         return Ok(None);
     }
+    super::action_policy::authorize_session_action(state, session_id, action)?;
     let session =
         entity(state, "sessions", session_id).ok_or_else(|| err("NOT_FOUND", "会话不存在"))?;
     if session["run_id"] != run_id || !matches!(session["role"].as_str(), Some("main" | "partner"))
@@ -111,9 +112,8 @@ impl V2Service {
                     if let Some(start)=run["started_at"].as_str().and_then(|s|DateTime::parse_from_rfc3339(s).ok()) {json!((start+chrono::Duration::seconds(secs)).to_rfc3339())} else {Value::Null}
                 };
             }
-            if updates.contains_key("advisor_interval_seconds") || updates.contains_key("advisor_interval") {
-                if let Some(seconds)=limits["advisor_interval_seconds"].as_i64() {run["advisor_next_due_at"]=json!((Utc::now()+chrono::Duration::seconds(seconds)).to_rfc3339());}
-            }
+            if (updates.contains_key("advisor_interval_seconds") || updates.contains_key("advisor_interval"))
+                && let Some(seconds)=limits["advisor_interval_seconds"].as_i64() {run["advisor_next_due_at"]=json!((Utc::now()+chrono::Duration::seconds(seconds)).to_rfc3339());}
             if limits["conditional_max_invocations"].as_u64().is_none_or(|v|v==0||v>1000) {return Err(err("INVALID_LIMITS","conditional_max_invocations 须为1–1000"));}
             run["limits"]=limits;run["config_revision"]=json!(run["config_revision"].as_u64().unwrap_or(0)+1);run["config_effective_at"]=json!(now()); revision(run); let result=run.clone();
             push(state,"limit_updates",json!({"id":id(),"key":key,"hash":hash,"run_id":run_id,"result":result,"created_at":now()}));

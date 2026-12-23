@@ -107,7 +107,12 @@ pub(super) async fn prepare_turn(
     prepared: &mut Value,
     invocation_id: &str,
 ) -> V2Result<()> {
-    let state = store.read(project).await?;
+    let snapshot = if prepared["context_snapshot"].is_object() {
+        prepared["context_snapshot"].clone()
+    } else {
+        store.read(project).await?
+    };
+    let state = super::role_context::evidence_snapshot(&snapshot, prepared);
     let session_id = prepared["session"]["id"].as_str().unwrap_or_default();
     let session = entity(&state, "sessions", session_id).unwrap_or(&prepared["session"]);
     let prior_epoch = session["evidence_context_epoch"].as_u64().unwrap_or(1);
@@ -153,6 +158,15 @@ pub(super) async fn prepare_turn(
                 .filter_map(Value::as_str)
                 .map(str::to_owned),
         );
+    } else if matches!(
+        session["role"].as_str(),
+        Some("advisor" | "memory" | "display")
+    ) {
+        keys = array(&prepared["lab"]["background_job"], "source_refs")
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect();
     } else {
         keys.extend(
             array(&state, "facts")
@@ -656,6 +670,7 @@ pub(super) fn apply_action(
     if action["type"] != "set_conditional_premises" {
         return Ok(None);
     }
+    super::action_policy::authorize_session_action(state, session_id, action)?;
     let session =
         entity(state, "sessions", session_id).ok_or_else(|| err("NOT_FOUND", "会话不存在"))?;
     if session["run_id"] != run_id || !matches!(session["role"].as_str(), Some("main" | "partner"))
@@ -968,7 +983,10 @@ mod tests {
             .unwrap();
         assert_eq!(prepared["exact_statements"]["statements"][0]["text"], exact);
         assert_eq!(prepared["statement_supply"][0]["sha256"], digest(exact));
-        assert!(array(&store.read(project_id).await.unwrap(), "evidence_reads").is_empty());
+        assert_eq!(
+            (array(&store.read(project_id).await.unwrap(), "evidence_reads")).len(),
+            0
+        );
         store
             .mutate(project_id, "test.bad_statement", None, |state| {
                 state["candidates"][0]["claim"] = json!("There exists a uniform constant C");
@@ -979,18 +997,19 @@ mod tests {
         prepare_turn(&store, project_id, &mut prepared, "i2")
             .await
             .unwrap();
-        assert!(array(&prepared, "statement_supply").is_empty());
+        assert_eq!((array(&prepared, "statement_supply")).len(), 0);
         assert_eq!(array(&prepared["exact_statements"], "unavailable").len(), 1);
         assert_eq!(
             prepared["statement_unavailable"][0]["code"],
             "STATEMENT_MISMATCH"
         );
-        assert!(
-            array(
+        assert_eq!(
+            (array(
                 &store.read(project_id).await.unwrap()["sessions"][0],
                 "statement_blockers"
-            )
-            .is_empty()
+            ))
+            .len(),
+            0
         );
         store
             .mutate(project_id, "test.delivered_mismatch", None, |state| {
@@ -1015,7 +1034,7 @@ mod tests {
             .unwrap();
         store.mutate(project_id, "test.delivered_repaired", None, |state| {
             record_supplied(state, &prepared, "i3");
-            assert!(array(&state["sessions"][0], "statement_blockers").is_empty());
+            assert_eq!((array(&state["sessions"][0], "statement_blockers")).len(), 0);
             let result = submission_premises(state, &json!({"declared_premises":[{"kind":"conditional","ref_id":"c","usage_location":"step 1"}]}), "s")?;
             assert_eq!(result["ready"], true);
             Ok(Value::Null)
@@ -1116,7 +1135,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(prepared["statement_supply"][0]["id"], second["id"]);
-        assert!(array(&prepared, "statement_unavailable").is_empty());
+        assert_eq!((array(&prepared, "statement_unavailable")).len(), 0);
     }
     #[test]
     fn revisions_and_partners_share_conditional_allowance() {
@@ -1170,7 +1189,7 @@ mod tests {
         assert_eq!(s["candidates"][0]["status"], "submitted");
         let mut ctx = json!({});
         augment_context(&s, &json!({"session":{"id":"s","role":"main"}}), &mut ctx);
-        assert!(array(&ctx, "fact_records").is_empty());
+        assert_eq!((array(&ctx, "fact_records")).len(), 0);
         assert!(
             array(&ctx, "experience_records")
                 .iter()

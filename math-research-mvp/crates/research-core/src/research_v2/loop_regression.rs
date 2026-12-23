@@ -271,7 +271,10 @@ mod loop_audit_tests {
             .unwrap();
         let rejected=service.apply_actions_inner(project,"r","a",1,&json!({"actions":[{"type":"submit_candidate","claim":"precise claim","proof":"full proof","declared_premises":[]}]}),&output,temp.path()).await.unwrap_err();
         assert_eq!(rejected.code, "STALE_CONTROL_EPOCH");
-        assert!(array(&service.store.read(project).await.unwrap(), "candidates").is_empty());
+        assert_eq!(
+            (array(&service.store.read(project).await.unwrap(), "candidates")).len(),
+            0
+        );
     }
     #[tokio::test]
     async fn reconstructed_main_receives_saved_mathematical_handoff() {

@@ -211,7 +211,7 @@ fn pending_urgent(state: &Value, session: &Value) -> bool {
     session["pending_urgent"] == true
         || array(state, "messages").iter().any(|message| {
             message["run_id"] == session["run_id"]
-                && message["priority"] == "urgent"
+                && super::scheduler::critical(message)
                 && message_pending(message)
                 && (message["target_session_id"] == session["id"]
                     || message["recipient_session_id"] == session["id"]
@@ -228,7 +228,7 @@ fn message_pending(message: &Value) -> bool {
     )
 }
 
-fn messages_for_session(state: &Value, session: &Value) -> Vec<Value> {
+fn messages_for_session(state: &Value, session: &Value, at: &str) -> Vec<Value> {
     array(state, "messages")
         .iter()
         .filter(|message| {
@@ -239,7 +239,7 @@ fn messages_for_session(state: &Value, session: &Value) -> Vec<Value> {
                 matches!(
                     session["phase"].as_str(),
                     Some("coordination" | "urgent_attention")
-                ) && (session["phase"] != "urgent_attention" || message["priority"] == "urgent")
+                ) && (session["phase"] != "urgent_attention" || super::scheduler::critical(message))
             } else {
                 true
             };
@@ -253,6 +253,14 @@ fn messages_for_session(state: &Value, session: &Value) -> Vec<Value> {
                 && target
                 && timely
                 && command_live
+                && (super::scheduler::critical(message)
+                    || super::scheduler::event_ready(
+                        state,
+                        session["id"].as_str().unwrap_or_default(),
+                        "messages",
+                        &message["id"],
+                        at,
+                    ))
         })
         .cloned()
         .collect()
@@ -279,18 +287,31 @@ fn acknowledge_messages(
         message["handled_by"] = json!(session_id);
         message["handled_at"] = json!(at);
         changed(message, at);
-        if let Some(advisory_id) = message["advisory_id"].as_str().map(str::to_owned) {
-            if let Ok(advisory) = entity_mut(state, "advisories", &advisory_id) {
-                advisory["state"] = json!("delivered_to_main");
-                changed(advisory, at);
-            }
+        if let Some(advisory_id) = message["advisory_id"].as_str().map(str::to_owned)
+            && let Ok(advisory) = entity_mut(state, "advisories", &advisory_id)
+        {
+            advisory["state"] = json!("delivered_to_main");
+            changed(advisory, at);
         }
     }
     entity_mut(state, "sessions", session_id)?["inflight_message_ids"] = json!([]);
     Ok(())
 }
 
-fn main_has_updates(state: &Value, run_id: &str) -> bool {
+fn main_has_updates(state: &Value, run_id: &str, at: &str) -> bool {
+    let Some(main) = array(state, "sessions").iter().find(|s| {
+        s["run_id"] == run_id
+            && s["role"] == "main"
+            && !matches!(s["state"].as_str(), Some("closed" | "lost"))
+    }) else {
+        return false;
+    };
+    if !super::scheduler::ordinary_ready(state, main, at) {
+        return false;
+    }
+    if super::scheduler::has_targeted_memory(state, main, at) {
+        return true;
+    }
     array(state, "commands").iter().any(|item| {
         item["run_id"] == run_id
             && (item["state"] == "queued"
@@ -315,14 +336,14 @@ fn background_session(
     sources: &[String],
     trigger: &str,
     at: &str,
-) -> bool {
+) -> V2Result<bool> {
     let run_id = run["id"].as_str().unwrap_or_default();
     if array(state, "background_jobs").iter().any(|job| {
         job["run_id"] == run_id
             && job["kind"] == role
             && matches!(job["state"].as_str(), Some("queued" | "running"))
     }) {
-        return false;
+        return Ok(false);
     }
     let previous = array(state, "background_jobs")
         .iter()
@@ -334,7 +355,7 @@ fn background_session(
             && job["attempt"].as_u64().unwrap_or(1) >= 2
             && trigger != "periodic"
     }) {
-        return false;
+        return Ok(false);
     }
     let attempt = previous
         .filter(|job| job["state"] == "failed" && job["source_refs"] == json!(sources))
@@ -364,8 +385,10 @@ fn background_session(
         "background_jobs",
         json!({"id":job_id,"run_id":run_id,"kind":role,"session_id":session["id"],"state":"queued","trigger":trigger,"source_refs":sources,"source_snapshot":snapshot,"research_overview":research_overview,"snapshot_revision":state["revision"],"attempt":attempt,"created_at":at,"planned_at":if role=="advisor" {run["advisor_next_due_at"].clone()} else {json!(at)}}),
     );
+    let sid = session["id"].as_str().unwrap_or_default().to_owned();
     push(state, "sessions", session);
-    true
+    super::task_contracts::ensure_session_contract(state, &sid)?;
+    Ok(true)
 }
 
 /// Called on a cloned aggregate before committing, so idle ticks produce no writes.
@@ -376,6 +399,7 @@ pub(super) fn tick_at(
     at: &str,
 ) -> V2Result<Value> {
     let mut did_change = initialize_run_at(state, run_id, at)?["changed"] == true;
+    did_change |= super::scheduler::sync_batches(state, run_id, at);
     let mut cancel_session_ids = Vec::new();
     let run = entity(state, "runs", run_id)
         .ok_or_else(|| err("NOT_FOUND", "找不到运行"))?
@@ -405,15 +429,18 @@ pub(super) fn tick_at(
                 array(state, "messages")
                     .iter()
                     .filter(|message| message["run_id"] == run_id
-                        && message["priority"] == "urgent"
+                        && super::scheduler::critical(message)
                         && message_pending(message)
+                        && !array(&session, "inflight_message_ids").contains(&message["id"])
                         && (message["target_role"] == "main"
                             || message["recipient_session_id"] == session["id"]
                             || message["target_session_id"] == session["id"]))
                     .map(|message| message["id"].clone())
                     .collect::<Vec<_>>()
             );
-            if session["urgent_cancel_requested_for"] != signal {
+            if signal.as_array().is_some_and(|ids| !ids.is_empty())
+                && session["urgent_cancel_requested_for"] != signal
+            {
                 let current = entity_mut(state, "sessions", sid)?;
                 current["urgent_cancel_requested_for"] = signal;
                 current["pending_urgent"] = json!(true);
@@ -427,7 +454,7 @@ pub(super) fn tick_at(
         if session["invocation_in_flight"] != true
             && session["state"] == "waiting"
             && session["phase"] == "waiting"
-            && (main_has_updates(state, run_id)
+            && (main_has_updates(state, run_id, at)
                 || (session["host_wait_targets"].is_array()
                     && session["route_blocked"] != true
                     && super::whiteboard24::waiting_targets(state, run_id).is_empty()))
@@ -445,6 +472,35 @@ pub(super) fn tick_at(
             current["resume_phase"] = current["phase"].clone();
             transition(state, sid, "urgent_attention", "urgent_message", at)?;
             entity_mut(state, "sessions", sid)?["state"] = json!("idle");
+            did_change = true;
+        }
+    }
+    let partners: Vec<Value> = array(state, "sessions")
+        .iter()
+        .filter(|s| {
+            s["run_id"] == run_id
+                && s["role"] == "partner"
+                && s["state"] == "waiting"
+                && s["invocation_in_flight"] != true
+        })
+        .cloned()
+        .collect();
+    for partner in partners {
+        if !super::whiteboard24::blocked(state, &partner)
+            && partner["route_blocked"] != true
+            && super::loop_control::current_task(state, &partner)
+                .is_none_or(|t| matches!(t["state"].as_str(), Some("queued" | "running")))
+            && super::scheduler::ordinary_ready(state, &partner, at)
+            && super::scheduler::has_targeted_memory(state, &partner, at)
+        {
+            let current = entity_mut(
+                state,
+                "sessions",
+                partner["id"].as_str().unwrap_or_default(),
+            )?;
+            current["state"] = json!("idle");
+            current["pending_followup"] = json!(true);
+            changed(current, at);
             did_change = true;
         }
     }
@@ -479,7 +535,7 @@ pub(super) fn tick_at(
             .filter(|job| {
                 job["state"] == "failed"
                     && job["attempt"].as_u64().unwrap_or(1) < 2
-                    && elapsed(&job["ended_at"], at) >= 30
+                    && elapsed(&job["ended_at"], at) >= super::scheduler::AUX_RETRY_SECONDS
             })
             .cloned();
         if let Some(job) = failed {
@@ -488,11 +544,12 @@ pub(super) fn tick_at(
                 .filter_map(Value::as_str)
                 .map(str::to_owned)
                 .collect();
-            did_change |= background_session(state, &run, role, model, &retry_sources, "retry", at);
+            did_change |=
+                background_session(state, &run, role, model, &retry_sources, "retry", at)?;
         }
     }
     if timestamp(run["advisor_next_due_at"].as_str().unwrap_or(at)) <= timestamp(at)
-        && background_session(state, &run, "advisor", model, &sources, "periodic", at)
+        && background_session(state, &run, "advisor", model, &sources, "periodic", at)?
     {
         let current = entity_mut(state, "runs", run_id)?;
         current["advisor_next_due_at"] = json!(later(
@@ -523,7 +580,7 @@ pub(super) fn tick_at(
             && (pending > 0 || run[&cursor_version] != version)
             && !run[&since].is_null()
             && (elapsed(&run[&since], at) >= period || (role == "memory" && pending >= 8))
-            && background_session(state, &run, role, model, &sources, "source_events", at)
+            && background_session(state, &run, role, model, &sources, "source_events", at)?
         {
             let current = entity_mut(state, "runs", run_id)?;
             current[&since] = Value::Null;
@@ -590,6 +647,8 @@ fn apply_pending(state: &mut Value, session_id: &str, at: &str) -> V2Result<()> 
     pending["applied_at"] = json!(at);
     pending["applied_epoch"] = json!(epoch);
     changed(pending, at);
+    super::task_contracts::ensure_session_contract(state, session_id)?;
+    super::scheduler::sync_batches(state, run["id"].as_str().unwrap_or_default(), at);
     Ok(())
 }
 
@@ -669,6 +728,17 @@ pub(super) fn prepare_turn_at(
     session_id: &str,
     at: &str,
 ) -> V2Result<Value> {
+    let mut capture = prepare_turn_inner(state, run_id, session_id, at)?;
+    capture["task_contract"] = super::task_contracts::ensure_session_contract(state, session_id)?;
+    Ok(capture)
+}
+
+fn prepare_turn_inner(
+    state: &mut Value,
+    run_id: &str,
+    session_id: &str,
+    at: &str,
+) -> V2Result<Value> {
     initialize_run_at(state, run_id, at)?;
     ensure_research_bindings(state, run_id, at)?;
     let session = entity(state, "sessions", session_id)
@@ -708,7 +778,7 @@ pub(super) fn prepare_turn_at(
                 "urgent_at_natural_boundary",
                 at,
             )?;
-        } else if main_has_updates(state, run_id)
+        } else if main_has_updates(state, run_id, at)
             && matches!(current["phase"].as_str(), Some("research" | "waiting"))
         {
             transition(
@@ -727,15 +797,15 @@ pub(super) fn prepare_turn_at(
         changed(job, at);
     }
     let session = entity(state, "sessions", session_id).unwrap().clone();
-    let messages = messages_for_session(state, &session);
+    let messages = messages_for_session(state, &session, at);
     let message_ids: Vec<Value> = messages
         .iter()
         .map(|message| message["id"].clone())
         .collect();
     for identifier in message_ids.iter().filter_map(Value::as_str) {
         let message = entity_mut(state, "messages", identifier)?;
-        message["state"] = json!("delivered");
-        message["delivered_at"] = json!(at);
+        message["state"] = json!("prepared");
+        message["prepared_at"] = json!(at);
         changed(message, at);
     }
     entity_mut(state, "sessions", session_id)?["inflight_message_ids"] = json!(message_ids);
@@ -755,6 +825,12 @@ pub(super) fn prepare_turn_at(
 }
 
 pub(super) fn execution_valid(state: &Value, session_id: &str, capture: &Value) -> bool {
+    if !capture["task_contract"].is_null()
+        && (capture["task_contract"]["session_id"] != session_id
+            || super::task_contracts::validate_contract(state, &capture["task_contract"]).is_err())
+    {
+        return false;
+    }
     let Some(session) = entity(state, "sessions", session_id) else {
         return false;
     };
@@ -992,8 +1068,9 @@ fn ensure_research_bindings(state: &mut Value, run_id: &str, at: &str) -> V2Resu
         .collect();
     for session in sessions {
         let sid = session["id"].as_str().unwrap_or_default();
-        if session["role"] == "partner" && session["task_id"].is_null() {
-            if let Some(task) = array(state, "tasks")
+        if session["role"] == "partner"
+            && session["task_id"].is_null()
+            && let Some(task) = array(state, "tasks")
                 .iter()
                 .rev()
                 .find(|task| {
@@ -1001,11 +1078,10 @@ fn ensure_research_bindings(state: &mut Value, run_id: &str, at: &str) -> V2Resu
                         && !matches!(task["state"].as_str(), Some("cancelled" | "superseded"))
                 })
                 .cloned()
-            {
-                let current = entity_mut(state, "sessions", sid)?;
-                current["task_id"] = task["id"].clone();
-                current["assignment_epoch"] = json!(task["task_epoch"].as_u64().unwrap_or(1));
-            }
+        {
+            let current = entity_mut(state, "sessions", sid)?;
+            current["task_id"] = task["id"].clone();
+            current["assignment_epoch"] = json!(task["task_epoch"].as_u64().unwrap_or(1));
         }
         // A deliberately detached main session may perform one arrangement after a route ban.
         if session["route_id"].is_null() && session["route_blocked"] != true {
@@ -1033,24 +1109,6 @@ fn ensure_research_bindings(state: &mut Value, run_id: &str, at: &str) -> V2Resu
         }
     }
     Ok(())
-}
-
-fn authorize(role: &str, action: &str) -> V2Result<()> {
-    let allowed = match action {
-        "register_route" | "set_route" => matches!(role, "main" | "partner"),
-        "assign_partner" | "withdraw_assignment" | "stop_partner" | "request_advisor" => {
-            role == "main"
-        }
-        _ => true,
-    };
-    if allowed {
-        Ok(())
-    } else {
-        Err(err(
-            "LAB_ROLE_FORBIDDEN",
-            format!("{role} 无权执行 {action}"),
-        ))
-    }
 }
 
 /// Reassignment within an existing slot is free; reopening a closed partner needs a slot.
@@ -1112,10 +1170,7 @@ pub(super) fn apply_action_at(
             Some("advisor" | "memory" | "display")
         )
     }) {
-        return Err(err(
-            "LAB_ROLE_FORBIDDEN",
-            "后台角色只能提交本角色的 background_result，无研究安排与事实写入权限",
-        ));
+        super::action_policy::authorize_session_action(state, session_id, action)?;
     }
     if !matches!(
         kind,
@@ -1134,7 +1189,7 @@ pub(super) fn apply_action_at(
     if author["run_id"] != run_id {
         return Err(err("LAB_WRONG_RUN", "会话不属于此运行"));
     }
-    authorize(author["role"].as_str().unwrap_or_default(), kind)?;
+    super::action_policy::authorize_session_action(state, session_id, action)?;
     if matches!(
         kind,
         "assign_partner" | "withdraw_assignment" | "stop_partner" | "request_advisor"
@@ -1299,13 +1354,13 @@ pub(super) fn apply_action_at(
                     current["continuation"] = Value::Null;
                 }
                 changed(current, at);
-                if kind == "stop_partner" {
-                    if let Some(task_id) = target["task_id"].as_str() {
-                        let task = entity_mut(state, "tasks", task_id)?;
-                        task["state"] = json!("cancelled");
-                        task["task_epoch"] = json!(task["task_epoch"].as_u64().unwrap_or(1) + 1);
-                        changed(task, at);
-                    }
+                if kind == "stop_partner"
+                    && let Some(task_id) = target["task_id"].as_str()
+                {
+                    let task = entity_mut(state, "tasks", task_id)?;
+                    task["state"] = json!("cancelled");
+                    task["task_epoch"] = json!(task["task_epoch"].as_u64().unwrap_or(1) + 1);
+                    changed(task, at);
                 }
                 Ok(Some(
                     json!({"partner_session_id":target_id,"cancel_session_ids":if kind=="stop_partner" {vec![target_id]} else {vec![]}}),
@@ -1322,7 +1377,7 @@ pub(super) fn apply_action_at(
                 &source_refs(state, run_id),
                 "requested",
                 at,
-            );
+            )?;
             Ok(Some(
                 json!({"created":created,"coalesced":!created,"cancel_session_ids":[]}),
             ))
@@ -1341,6 +1396,11 @@ pub(super) fn checkpoint_at(
     if checkpoint.is_null() {
         return Ok(None);
     }
+    super::action_policy::authorize_session_action(
+        state,
+        session_id,
+        &json!({"type":"checkpoint"}),
+    )?;
     for key in [
         "proof_goal",
         "local_assumptions",
@@ -1362,25 +1422,25 @@ pub(super) fn checkpoint_at(
         }
     }
     let session = entity(state, "sessions", session_id).unwrap().clone();
-    if let Some(artifact_id) = artifact["id"].as_str() {
-        if let Some(existing) = array(state, "proof_checkpoints").iter().find(|existing| {
+    if let Some(artifact_id) = artifact["id"].as_str()
+        && let Some(existing) = array(state, "proof_checkpoints").iter().find(|existing| {
             existing["session_id"] == session_id && existing["artifact_id"] == artifact_id
-        }) {
-            if [
-                "proof_goal",
-                "local_assumptions",
-                "symbols",
-                "unfinished_steps",
-                "next_step",
-                "draft_refs",
-            ]
-            .iter()
-            .any(|field| existing[*field] != checkpoint[*field])
-            {
-                return Err(err("LAB_CHECKPOINT_CONFLICT", "同一输出的交接内容发生冲突"));
-            }
-            return Ok(existing["id"].as_str().map(str::to_owned));
+        })
+    {
+        if [
+            "proof_goal",
+            "local_assumptions",
+            "symbols",
+            "unfinished_steps",
+            "next_step",
+            "draft_refs",
+        ]
+        .iter()
+        .any(|field| existing[*field] != checkpoint[*field])
+        {
+            return Err(err("LAB_CHECKPOINT_CONFLICT", "同一输出的交接内容发生冲突"));
         }
+        return Ok(existing["id"].as_str().map(str::to_owned));
     }
     let identifier = id();
     push(
@@ -1401,6 +1461,11 @@ fn background_result_at(
 ) -> V2Result<Value> {
     let session = entity(state, "sessions", session_id).unwrap().clone();
     let role = session["role"].as_str().unwrap_or_default();
+    super::action_policy::authorize_session_action(
+        state,
+        session_id,
+        &json!({"type":"background_result"}),
+    )?;
     let job_id = text_field(&session, "background_job_id")?;
     let job = entity(state, "background_jobs", job_id)
         .ok_or_else(|| err("LAB_JOB_MISSING", "后台任务不存在"))?
@@ -1525,6 +1590,7 @@ pub(super) fn after_turn_at(
     artifact: &Value,
     at: &str,
 ) -> V2Result<Value> {
+    super::action_policy::authorize_control(state, session_id, control)?;
     let session = entity(state, "sessions", session_id)
         .ok_or_else(|| err("NOT_FOUND", "会话不存在"))?
         .clone();
@@ -1755,12 +1821,12 @@ pub(super) fn fail_turn_at(
         .iter()
         .filter_map(Value::as_str)
     {
-        if let Ok(message) = entity_mut(state, "messages", identifier) {
-            if message["state"] == "delivered" {
-                message["state"] = json!("queued");
-                message["status"] = json!("queued");
-                changed(message, at);
-            }
+        if let Ok(message) = entity_mut(state, "messages", identifier)
+            && matches!(message["state"].as_str(), Some("prepared" | "delivered"))
+        {
+            message["state"] = json!("queued");
+            message["status"] = json!("queued");
+            changed(message, at);
         }
     }
     entity_mut(state, "sessions", session_id)?["inflight_message_ids"] = json!([]);
@@ -1848,10 +1914,18 @@ pub(super) fn prompt(prepared: &Value, role: &str) -> String {
         }
         _ => "你是独立审核猫，只审核冻结候选版本，不修改研究分工。",
     };
-    format!(
+    let prompt = format!(
         "\n\n{shared}\n{instructions}\n领研猫专属：problem_spec.normalization_state=pending 时，首轮先完整阅读原始输入，在控制文件的 actions 数组中追加 {{\"type\":\"frame_problem\",\"expected_revision\":当前problem_spec.revision,\"math_statement\":完整数学题面字符串,\"research_description\":非数学说明字符串,\"problem_source_artifact_ids\":[已实际阅读并用于定义本题的导入材料ID]}}；problem_source_artifact_ids 的元素是 JSON 字符串；题面完全来自原始消息时显式填写 []。当前题目输入清单在 .mathcat-context.json 的 problem_input_manifest，只选择定义题目/假设的材料，不把无关参考文献当题面。多份未分类附件时必须明确选择；单一未分类启动附件仅作为未验证输入上下文保守保留。来源清单不赋予任何引理可信保证；这是字段示意，实际必须填写合法 JSON 值，不要创建顶层 frame_problem 字段。把任意混合输入整理为完整数学对象、假设、量词、范围和目标，以及非数学描述。不得增添假设、遗漏边界或把数学限制放入说明。无法可靠分离时保留相关原文并说明歧义，不猜测。原始问题仍为数学目标，整理内容是未独立核对的展示。之后仅人类明确改题才能重定义目标。reframe_goal 意见要求你检查现目标/路线是否有效并通过 actions 中的 command_response 条目回应，不授权自行改原题。人工 collaborative 模式下，任何本轮组织动作及安排完成后的下一阶段都会冻结待批；提交整批 actions 与 phase_result，等待批准，不要伪称已执行。可在 actions 中添加 {{\"type\":\"set_focus\",\"focus\":下一数学目标字符串}} 说明你自己的下一数学目标。普通停止伙伴在当前任务边界生效，禁令仍立即生效。\n当前阶段与可靠控制上下文：\n{}",
         serde_json::to_string_pretty(lab).unwrap_or_default()
-    )
+    );
+    if role == "main" {
+        prompt
+    } else {
+        format!(
+            "\n{shared}\n{instructions}\n当前阶段与可靠控制上下文：\n{}",
+            serde_json::to_string_pretty(lab).unwrap_or_default()
+        )
+    }
 }
 
 #[cfg(test)]

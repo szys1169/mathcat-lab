@@ -253,6 +253,13 @@ pub(super) fn stage(
             "已有待批准分工，不能覆盖人工正在阅读的方案",
         ));
     }
+    let envelope = super::action_policy::bind_output(state, session, artifact, control)?;
+    let identities: Vec<Value> = array(control, "actions")
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| organization(a))
+        .map(|(i, _)| envelope["actions"][i].clone())
+        .collect();
     // Validate the complete batch on a clone. No partial organizational change
     // can escape when a later action is invalid or exceeds the partner limit.
     let mut preview = state.clone();
@@ -271,7 +278,7 @@ pub(super) fn stage(
         })
         .collect();
     let affected_versions: Vec<Value> = affected.iter().filter_map(Value::as_str).filter_map(|sid|entity(state,"sessions",sid)).map(|s|json!({"id":s["id"],"control_epoch":s["control_epoch"],"assignment_revision":s["assignment_revision"],"task_id":s["task_id"],"task_epoch":s["task_id"].as_str().and_then(|tid|entity(state,"tasks",tid)).map(|t|t["task_epoch"].clone())})).collect();
-    let plan = json!({"id":id(),"run_id":run,"session_id":session,"revision":1,"state":"pending",
+    let plan = json!({"id":id(),"run_id":run,"session_id":session,"revision":1,"state":"pending","action_identities":identities,
         "actions":actions,"affected_session_ids":affected,"source_artifact_id":artifact["id"],
         "affected_versions":affected_versions,
         "problem_version":state["problem_version"],"control_epoch":r["control_epoch"],
@@ -298,7 +305,7 @@ pub(super) fn stage(
         push(
             state,
             "action_receipts",
-            json!({"id":format!("plan:{}:{index}",plan["id"].as_str().unwrap_or_default()),"run_id":run,"session_id":session,"planning_proposal_id":plan["id"],"action":action,"source_command_ids":action.get("source_command_ids").cloned().unwrap_or_else(||json!([])),"status":"pending_approval","result_refs":[],"output_artifact_id":artifact["id"],"created_at":now()}),
+            json!({"id":identities[index]["id"],"action_identity":identities[index],"run_id":run,"session_id":session,"planning_proposal_id":plan["id"],"action":action,"source_command_ids":action.get("source_command_ids").cloned().unwrap_or_else(||json!([])),"status":"pending_approval","result_refs":[],"output_artifact_id":artifact["id"],"created_at":now()}),
         );
     }
     Ok(true)
@@ -348,6 +355,7 @@ pub(super) fn execute_organization(
         return Err(err("INVALID_ROLE", "仅领研猫可安排分工"));
     }
     let kind = action_type(action);
+    super::action_policy::authorize_session_action(state, session, action)?;
     if kind == "set_focus" {
         let focus = text(action, "focus")?;
         let s = entity_mut(state, "sessions", session)?;
@@ -364,12 +372,11 @@ pub(super) fn execute_organization(
         let route = action["route_id"]
             .as_str()
             .or_else(|| author["route_id"].as_str());
-        if let Some(route) = route {
-            if entity(state, "routes", route).is_none_or(|v| v["run_id"] != run)
-                || lab::route_blocked(state, route)
-            {
-                return Err(err("ROUTE_BLOCKED", "伙伴路线不存在或已被禁止"));
-            }
+        if let Some(route) = route
+            && (entity(state, "routes", route).is_none_or(|v| v["run_id"] != run)
+                || lab::route_blocked(state, route))
+        {
+            return Err(err("ROUTE_BLOCKED", "伙伴路线不存在或已被禁止"));
         }
         let mut partner = new_session(state, &r, "partner", Some(focus), model);
         let task = json!({"id":id(),"run_id":run,"owner_session_id":partner["id"],"kind":"research","focus":focus,
@@ -378,8 +385,14 @@ pub(super) fn execute_organization(
         partner["route_id"] = json!(route);
         partner["assignment_epoch"] = json!(1);
         push(state, "tasks", task.clone());
+        let sid = partner["id"].as_str().unwrap_or_default().to_owned();
         push(state, "sessions", partner);
-        return Ok(task);
+        super::task_contracts::ensure_session_contract(state, &sid)?;
+        return Ok(
+            entity(state, "tasks", task["id"].as_str().unwrap_or_default())
+                .unwrap()
+                .clone(),
+        );
     }
     if kind == "stop_partner" {
         let sid = action["partner_session_id"]
@@ -473,6 +486,14 @@ fn decide(
         ));
     }
     let session = plan["session_id"].as_str().unwrap_or_default();
+    if plan["action_identities"].is_array()
+        && array(&plan, "action_identities").len() != array(&plan, "actions").len()
+    {
+        return Err(err(
+            "ACTION_PAYLOAD_CONFLICT",
+            "待批准动作数量与冻结输出不符",
+        ));
+    }
     let mut results = Vec::new();
     if decision == "approve" {
         for expected in array(&plan, "affected_versions") {
@@ -494,6 +515,13 @@ fn decide(
             }
         }
         for (index, action) in array(&plan, "actions").iter().enumerate() {
+            if let Some(expected) = plan["action_identities"][index]["payload_sha256"].as_str() {
+                let canonical =
+                    super::action_policy::canonical_control(&json!({"actions":[action]}))?;
+                if digest(&canonical["actions"][0].to_string()) != expected {
+                    return Err(err("ACTION_PAYLOAD_CONFLICT", "待批准动作与冻结输出不符"));
+                }
+            }
             super::collaboration23::validate_source_commands(state, run, session, action)?;
             if array(action, "source_command_ids")
                 .iter()
@@ -512,7 +540,10 @@ fn decide(
             let before = state.clone();
             let result = execute_organization(state, run, session, action, model)?;
             let refs = super::collaboration23::result_refs(&before, state, &result);
-            let record = entity_mut(state, "action_receipts", &format!("plan:{plan_id}:{index}"))?;
+            let receipt_id = plan["action_identities"][index]["id"]
+                .as_str()
+                .map_or_else(|| format!("plan:{plan_id}:{index}"), str::to_owned);
+            let record = entity_mut(state, "action_receipts", &receipt_id)?;
             record["status"] = json!("applied");
             record["result"] = result.clone();
             record["result_refs"] = json!(refs);
