@@ -190,7 +190,7 @@ async fn problem_context_frame_and_submit_same_output_freezes_sources_and_old_ro
     let mut packet = enhancements::proof_packet(&store, project_id, &reviewer)
         .await
         .unwrap();
-    evidence22::augment_packet(&state, &reviewer, &mut packet);
+    evidence22::augment_packet(&state, &reviewer, &mut packet).unwrap();
     assert_eq!(packet["problem_sources"][0]["text"], EXACT);
     assert_eq!(packet["sources"][0]["assurance"], "unreviewed_input");
     assert!(

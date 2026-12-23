@@ -27,6 +27,8 @@ use tokio::sync::Mutex;
 
 mod collaboration23;
 mod lifecycle;
+mod project_memory;
+mod reasoning;
 mod whiteboard24;
 
 const ACTOR: &str = "local-owner";
@@ -80,6 +82,11 @@ pub fn router(service: V2Service, token: String) -> Router {
         .route("/projects/{p}/runs/{r}/mode", post(whiteboard24::mode))
         .route("/projects/{p}/proof-tree", get(collaboration23::proof_tree))
         .route("/projects/{p}/events", get(events))
+        .route("/projects/{p}/reasoning", get(reasoning::index))
+        .route(
+            "/projects/{p}/reasoning/{invocation}",
+            get(reasoning::detail),
+        )
         .route("/projects/{p}/runs", post(start_run))
         .route("/projects/{p}/runs/{r}", get(read_run))
         .route(
@@ -181,6 +188,21 @@ pub fn router(service: V2Service, token: String) -> Router {
         .route("/projects/{p}/material-imports", post(import_material))
         .route("/projects/{p}/evidence", get(evidence))
         .route("/projects/{p}/evidence/search", get(search_evidence))
+        .route("/projects/{p}/memory", get(project_memory::list))
+        .route("/projects/{p}/memory/{m}/read", get(project_memory::read))
+        .route(
+            "/projects/{p}/memory/{m}/prepare",
+            post(project_memory::prepare),
+        )
+        .route("/projects/{p}/memory/{m}/uses", get(project_memory::uses))
+        .route(
+            "/projects/{p}/memory/{m}/changes",
+            post(project_memory::change),
+        )
+        .route(
+            "/projects/{p}/memory/{m}/versions",
+            get(project_memory::history),
+        )
         .route("/projects/{p}/memory/search", get(search_evidence))
         .route(
             "/projects/{p}/interaction-executions",
@@ -220,8 +242,18 @@ impl IntoResponse for ApiError {
         let status = match code {
             "AUTH_REQUIRED" => StatusCode::UNAUTHORIZED,
             "FORBIDDEN" | "WORKSPACE_DENIED" | "ORIGIN_DENIED" => StatusCode::FORBIDDEN,
-            "NOT_FOUND" | "PROJECT_NOT_FOUND" | "ARTIFACT_NOT_FOUND" => StatusCode::NOT_FOUND,
-            "REVISION_CONFLICT"
+            "NOT_FOUND"
+            | "PROJECT_NOT_FOUND"
+            | "ARTIFACT_NOT_FOUND"
+            | "MEMORY_NOT_FOUND"
+            | "REASONING_UNAVAILABLE" => StatusCode::NOT_FOUND,
+            "MEMORY_CATALOG_CONFLICT"
+            | "MEMORY_REVISION_CONFLICT"
+            | "MEMORY_IDEMPOTENCY_CONFLICT"
+            | "MEMORY_CURSOR_STALE"
+            | "MEMORY_SOURCE_CHANGED"
+            | "MEMORY_REFERENCE_INACTIVE"
+            | "REVISION_CONFLICT"
             | "IDEMPOTENCY_CONFLICT"
             | "ACTIVE_RUN_EXISTS"
             | "RUN_ACTIVE"
@@ -714,6 +746,7 @@ async fn start_run(
             "verification",
             "model",
             "reasoning_effort",
+            "expected_versions",
         ],
     )?;
     let result = state.service.start_run(&p, input, &key).await?;

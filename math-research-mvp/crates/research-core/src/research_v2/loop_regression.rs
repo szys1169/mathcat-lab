@@ -4,6 +4,9 @@ mod loop_audit_tests {
     use research_worker_runtime::research_v2::{TurnError, TurnOutput};
     use std::collections::HashSet;
 
+    const GROWTH_SEGMENT: &str =
+        "reasoning growth fixture: keep this body out of the project document. ";
+
     #[test]
     fn queued_human_command_should_wake_goal_review_wait() {
         let session = json!({"id":"main","role":"main","run_id":"run"});
@@ -44,7 +47,21 @@ mod loop_audit_tests {
                     "simulated reviewer failure",
                 ));
             }
-            let control = if self.mode == "bad_path" {
+            let control = if self.mode == "measure_reasoning_growth" {
+                match request.binding.role.as_str() {
+                    "main" => {
+                        json!({"actions":[],"phase_result":{"next_phase":"research","reason":"continue the offline run"}})
+                    }
+                    "display" => {
+                        json!({"actions":[],"background_result":{"title":"offline progress","body":"fixture","source_refs":[],"actor_refs":[],"route_refs":[],"evidence_refs":[],"statement_refs":[]}})
+                    }
+                    "memory" => json!({"actions":[],"background_result":{"entries":[]}}),
+                    "advisor" => {
+                        json!({"actions":[],"background_result":{"observation":"offline growth fixture","evidence_refs":[],"concern":"none","suggested_change":"none","uncertainty":"synthetic","priority":"normal","repeat_assessment":"insufficient evidence"}})
+                    }
+                    _ => json!({"actions":[]}),
+                }
+            } else if self.mode == "bad_path" {
                 json!({"actions":[{"type":"submit_candidate","claim":"a claim","proof_path":"missing-proof.md","covers_goal":true,"declared_premises":[]}]})
             } else {
                 json!({"actions":[{"type":"submit_candidate","claim":"a claim","proof":"a proof","covers_goal":true,"declared_premises":[]}]})
@@ -55,13 +72,44 @@ mod loop_audit_tests {
             let _ = events
                 .send(json!({"type":"activity.delta","text":"fixture"}))
                 .await;
+            if self.mode == "reasoning_flood" {
+                for index in 0..201 {
+                    events
+                        .send(json!({"type":"activity.delta","text":format!("ordinary {index}")}))
+                        .await
+                        .unwrap();
+                }
+                for index in 0..205 {
+                    events.send(json!({"type":"reasoning.delta","item_id":"item_0","text":index.to_string()}))
+                        .await.unwrap();
+                }
+                events
+                    .send(json!({"type":"reasoning.completed","item_id":"item_0","text":"Done."}))
+                    .await
+                    .unwrap();
+            }
+            let reasoning = if self.mode == "measure_reasoning_growth" {
+                let summary = GROWTH_SEGMENT.repeat(24);
+                for index in 0..50 {
+                    events.send(json!({"type":"reasoning.delta","item_id":"item_0","text":format!("sample {index}")})).await.unwrap();
+                }
+                events
+                    .send(json!({"type":"reasoning.completed","item_id":"item_0","text":summary}))
+                    .await
+                    .unwrap();
+                summary
+            } else {
+                "Check the boundary case.".into()
+            };
             Ok(TurnOutput {
                 native_session_id: Some("12345678-1234-1234-1234-123456789abc".into()),
                 text: "Fixture output".into(),
                 input_tokens: Some(1),
                 output_tokens: Some(1),
-                cached_input_tokens: None,
-                reconstructed: false,
+                reasoning_segments: vec![json!({
+                    "item_id":"item_0","order":0,"kind":"completed","text":reasoning
+                })],
+                ..TurnOutput::default()
             })
         }
     }
@@ -77,7 +125,8 @@ mod loop_audit_tests {
         let service =
             V2Service::with_backend(store, V2Config::default(), Arc::new(AuditBackend { mode }));
         let project = p["id"].as_str().unwrap().to_owned();
-        service.start_run(&project,json!({"start_authorized":true,"duration_seconds":60,"limits":{"max_invocations":10}}),"start").await.unwrap();
+        let max_invocations = if mode == "reasoning_flood" { 1 } else { 10 };
+        service.start_run(&project,json!({"start_authorized":true,"duration_seconds":60,"limits":{"max_invocations":max_invocations}}),"start").await.unwrap();
         (temp, service, project)
     }
     async fn waiting(service: &V2Service, project: &str, role: &str) -> Value {
@@ -117,6 +166,189 @@ mod loop_audit_tests {
             later["runs"][0]["state"],
             array(&state, "usage").len(),
             array(&later, "usage").len()
+        );
+    }
+
+    #[tokio::test]
+    async fn reasoning_events_do_not_evict_activities_or_advance_research_revision() {
+        let (_temp, service, project) = fixture("reasoning_flood").await;
+        let page = tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                let page = service
+                    .store
+                    .events_by_type(
+                        &project,
+                        0,
+                        &["reasoning.delta", "reasoning.completed"],
+                        206,
+                    )
+                    .await
+                    .unwrap();
+                if page.events.len() == 206 {
+                    break page;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let snapshot = service.store.read(&project).await.unwrap();
+        service.shutdown().await.unwrap();
+        let revision = &page.events[0]["research_revision"];
+        assert!(
+            page.events
+                .iter()
+                .all(|event| event["research_revision"] == *revision)
+        );
+        let activities = array(&snapshot, "activities");
+        assert_eq!(activities.len(), 200);
+        assert_eq!(activities.first().unwrap()["text"], "ordinary 1");
+        assert_eq!(activities.last().unwrap()["text"], "ordinary 200");
+        assert_eq!(page.events[205]["payload"]["stale"], false);
+    }
+
+    #[tokio::test]
+    async fn reasoning_artifact_is_hash_bound_to_the_committed_invocation() {
+        let (_temp, service, project) = fixture("reasoning_artifact").await;
+        let state = tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                let state = service.store.read(&project).await.unwrap();
+                if array(&state, "invocation_records")
+                    .iter()
+                    .any(|row| row["status"] == "committed")
+                {
+                    break state;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        service.shutdown().await.unwrap();
+        let records = array(&state, "invocation_records");
+        let call = records
+            .iter()
+            .find(|row| row["status"] == "committed")
+            .unwrap();
+        let index = array(&state, "reasoning_traces");
+        let trace = index
+            .iter()
+            .find(|row| row["invocation_id"] == call["id"])
+            .expect("committed invocation has a trace");
+        let row_bytes = trace.to_string().len();
+        assert!(row_bytes < 1024);
+        let index_bytes = json!(vec![trace; 1000]).to_string().len();
+        eprintln!("TRACE_INDEX row={row_bytes} synthetic_1000={index_bytes}");
+        let receipt = &call["payload"]["backend_receipt"];
+        let (artifact, bytes) = service
+            .store
+            .read_artifact(&project, trace["artifact_id"].as_str().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(artifact["sha256"], receipt["reasoning_sha256"]);
+        assert_eq!(artifact["id"], receipt["reasoning_artifact_id"]);
+        assert_eq!(artifact["sha256"], hex::encode(Sha256::digest(&bytes)));
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["invocation_id"], call["id"]);
+        assert_eq!(body["role"], "main");
+        assert_eq!(body["segments"][0]["text"], "Check the boundary case.");
+        let usage = entity(&state, "usage", call["id"].as_str().unwrap()).unwrap();
+        assert_eq!(usage["reasoning_segments"], 1);
+        assert_eq!(usage["reasoning_artifact_id"], artifact["id"]);
+    }
+
+    #[tokio::test]
+    async fn long_scripted_run_keeps_reasoning_bodies_outside_the_project_document() {
+        const CALLS: usize = 24;
+        let temp = tempfile::tempdir().unwrap();
+        let store = V2Store::connect(
+            &temp.path().join("growth.sqlite"),
+            &temp.path().join("data"),
+        )
+        .await
+        .unwrap();
+        let initial = store
+            .create_project(
+                json!({"title":"growth","problem":"offline growth fixture"}),
+                "create",
+            )
+            .await
+            .unwrap();
+        let project = initial["id"].as_str().unwrap();
+        let before = serde_json::to_vec(&store.read(project).await.unwrap())
+            .unwrap()
+            .len();
+        let service = V2Service::with_backend(
+            store,
+            V2Config::default(),
+            Arc::new(AuditBackend {
+                mode: "measure_reasoning_growth",
+            }),
+        );
+        service.start_run(project,json!({"start_authorized":true,"duration_seconds":120,"limits":{"max_invocations":CALLS,"memory_interval_seconds":3600,"display_interval_seconds":3600,"advisor_interval_seconds":3600}}),"start").await.unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(90), async {
+            loop {
+                let snapshot = service.store.read(project).await.unwrap();
+                if array(&snapshot, "reasoning_traces").len() == CALLS
+                    || snapshot["runs"][0]["state"] == "ended"
+                {
+                    return snapshot;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await;
+        service.shutdown().await.unwrap();
+        let state = result.expect("all scripted calls must commit within the measurement window");
+        let traces = array(&state, "reasoning_traces");
+        assert_eq!(traces.len(), CALLS);
+        let ids = traces
+            .iter()
+            .map(|row| row["invocation_id"].as_str().unwrap())
+            .collect::<HashSet<_>>();
+        assert_eq!(ids.len(), CALLS);
+        let body = serde_json::to_vec(&state).unwrap();
+        assert!(!std::str::from_utf8(&body).unwrap().contains(GROWTH_SEGMENT));
+        let mut artifacts = 0;
+        for trace in traces {
+            let (_, bytes) = service
+                .store
+                .read_artifact(project, trace["artifact_id"].as_str().unwrap())
+                .await
+                .unwrap();
+            assert!(
+                std::str::from_utf8(&bytes)
+                    .unwrap()
+                    .contains(GROWTH_SEGMENT)
+            );
+            artifacts += bytes.len();
+        }
+        let index = serde_json::to_vec(traces).unwrap().len();
+        let types = ["reasoning.delta", "reasoning.completed"];
+        let first = service
+            .store
+            .events_by_type(project, 0, &types, 1000)
+            .await
+            .unwrap();
+        assert_eq!(first.events.len(), 1000);
+        let cursor = first.next_after.expect("the event log spans two pages");
+        let remainder = service
+            .store
+            .events_by_type(project, cursor, &types, 1000)
+            .await
+            .unwrap();
+        assert!(remainder.next_after.is_none());
+        assert!(
+            remainder
+                .events
+                .iter()
+                .all(|entry| entry["seq"].as_u64().unwrap() > cursor)
+        );
+        let events = first.events.len() + remainder.events.len();
+        assert_eq!(events, CALLS * 51);
+        eprintln!(
+            "REASONING_GROWTH calls={CALLS} events={events} project_before={before} project_after={} index_bytes={index} artifact_bytes={artifacts}",
+            body.len()
         );
     }
     #[tokio::test]

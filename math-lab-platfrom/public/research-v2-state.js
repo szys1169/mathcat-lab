@@ -34,6 +34,25 @@ export function commandFor(project,type,{node,run=latestRun(project),text="",pay
   return {type,target,...(run?{run_id:run.id}:{}),expected_versions:expectedVersions(project,run),apply_at:applyAt||(["challenge_evidence","pause_run","resume_run","stop_run"].includes(type)?"immediate":"next_safe_boundary"),payload:payload||(runAction?{reason:text||"用户通过白板操作"}:type==="challenge_evidence"?{reason:text,request_paid_review:false}:{text})};
 }
 export function uniqueEvents(items){const ids=new Set();return items.filter(event=>{const id=event.event_id??(event.project_id+":"+event.seq);if(ids.has(id))return false;ids.add(id);return true;}).sort((a,b)=>(a.seq||0)-(b.seq||0));}
-export function publicEventText(event){const p=event.payload||event.data||{};const a=p.activity||p;return readable(a.text??a.content??a.delta??a.summary??a.message);}
+export function isReasoningDelta(event) {
+  return event.type === 'reasoning.delta' || (event.type === 'activity.delta'
+    && (event.payload || event.data)?.source === 'provider_public_summary');
+}
+export function publicEventText(event) {
+  const payload = event.payload || event.data || {};
+  if (event.type === 'reasoning.completed' || event.type?.startsWith('tool.')) {
+    const fields = event.type === 'reasoning.completed'
+      ? [payload.text || payload.summary]
+      : [payload.tool, payload.server, payload.tool_name,
+          payload.query || payload.command || payload.activity?.text || payload.text || payload.message, payload.status,
+          Number.isInteger(payload.exit_code) ? '退出码 ' + payload.exit_code : null];
+    const characters = [...fields.filter(value => typeof value === 'string' && value).join(' · ')];
+    const limit = 480;
+    return characters.slice(0, limit).join('')
+      + (characters.length > limit || payload.truncated === true ? '…（已截断）' : '');
+  }
+  const activity = payload.activity || payload;
+  return readable(activity.text ?? activity.content ?? activity.delta ?? activity.summary ?? activity.message);
+}
 export function researchReplies(project){const sessions=new Map(project.sessions.map(s=>[s.id,s]));return project.nodes.filter(n=>n.node_type==="note"&&n.author&&["main","partner","reviewer"].includes(sessions.get(n.author)?.role)).map(n=>({...n,role:sessions.get(n.author).role,run_id:sessions.get(n.author).run_id}));}
 export function remainingTime(run,now=Date.now()){if(!run?.deadline_at)return null;const deadline=Date.parse(run.deadline_at);return Number.isFinite(deadline)?Math.max(0,Math.ceil((deadline-now)/1000)):null;}

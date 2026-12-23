@@ -1,4 +1,4 @@
-import {normalizeSnapshot,latestRun,commandFor,uniqueEvents,publicEventText,researchReplies,label,readable,displayResearchPath,researchResultCaption,isTrusted} from './research-v2-state.js';
+import {normalizeSnapshot,latestRun,commandFor,uniqueEvents,publicEventText,researchReplies,label,readable,displayResearchPath,researchResultCaption,isTrusted,isReasoningDelta} from './research-v2-state.js';
 import {chooseResearchStart} from './research-start.js';
 
 const BASE='/api/v2/research/projects';
@@ -9,7 +9,7 @@ const roles={main:'领研猫',partner:'伙伴猫',reviewer:'独立审查',discus
 
 export function classicProjection(conversation,project,events=[]){
   const run=latestRun(project);const active=run&&run.state!=='ended';const independent=project.interactions.some(row=>row.state!=='ended');
-  const details=events.filter(e=>/^(activity|tool|message\.delta)/.test(e.type||'')&&!e.payload?.discussion_id).slice(-80).map(e=>publicEventText(e)||e.type);
+  const details=events.filter(e=>!isReasoningDelta(e)&&/^(activity\.|tool\.|message\.delta|reasoning\.completed)/.test(e.type||'')&&!e.payload?.discussion_id).slice(-80).map(e=>publicEventText(e)||e.type);
   const messages=[...(conversation.messages||[])];
   if(!messages.length)messages.push({id:'v2-problem-'+project.id,role:'user',content:project.problem,createdAt:project.created_at,capabilityId:'rethlas-research'});
   for(const note of researchReplies(project))messages.push({id:'v2-note-'+note.id,role:'assistant',executor:'Codex',researchAgent:roles[note.role],content:note.body,createdAt:note.created_at,activityDetails:['问题版本 '+note.problem_version+'；'+label(note.assurance)+'；'+label(note.validity)]});
@@ -44,14 +44,27 @@ export class ClassicResearchClient{
   async request(path,{method='GET',body,idempotencyKey}={}){
     const key=method+' '+path+' '+JSON.stringify(body);if(method!=='GET'&&!this.keys.has(key))this.keys.set(key,crypto.randomUUID());
     const response=await this.fetch(path,{method,headers:{'content-type':'application/json',...(method!=='GET'?{'Idempotency-Key':idempotencyKey||this.keys.get(key)}:{})},body:body===undefined?undefined:JSON.stringify(body)});
-    const value=await response.json();if(!response.ok)throw Object.assign(new Error(value.error?.message||value.message||value.error||'操作失败'),{status:response.status});
+    const value=await response.json();if(!response.ok)throw Object.assign(new Error(value.error?.message||value.message||value.error||'操作失败'),{status:response.status,code:value.error?.code,details:value.error?.details});
     if(value.contract&&value.contract!=='mathcat-research/v2')throw new Error('研究服务协议不匹配，未显示虚假回执。');this.keys.delete(key);return value;
   }
   path(project,suffix=''){return BASE+'/'+encode(project.id)+suffix;}
   async load(conversation){
-    const project=normalizeSnapshot(await this.request(BASE+'/'+encode(conversation.researchProjectId)+'/snapshot'));let history=this.histories.get(project.id)||{events:[],cursor:Math.max(0,project.event_cursor-1000)};
-    if(project.event_cursor>history.cursor){const response=await this.request(this.path(project,'/events?format=json&after='+history.cursor));history={events:uniqueEvents([...history.events,...(response.events||[])]).slice(-1000),cursor:response.event_cursor??history.cursor};this.histories.set(project.id,history);}
-    this.projects.set(conversation.id,project);return classicProjection(conversation,project,history.events);
+    const project = normalizeSnapshot(await this.request(BASE+'/'+encode(conversation.researchProjectId)+'/snapshot'));
+    let history = this.histories.get(project.id) || {events:[],cursor:0};
+    while (project.event_cursor > history.cursor) {
+      const response = await this.request(this.path(project,'/events?format=json&after='+history.cursor));
+      const latest = this.histories.get(project.id);
+      if (latest?.cursor > history.cursor) {
+        history = latest;
+        continue;
+      }
+      if (!Number.isSafeInteger(response.event_cursor) || response.event_cursor <= history.cursor) break;
+      const events = (response.events || []).filter(event => !isReasoningDelta(event));
+      history = {events:uniqueEvents([...history.events,...events]).slice(-1000),cursor:response.event_cursor};
+      this.histories.set(project.id, history);
+    }
+    this.projects.set(conversation.id,project);
+    return classicProjection(conversation,project,history.events);
   }
   async command(project,type,{text='',node,payload}={}){return this.request(this.path(project,'/commands'),{method:'POST',body:commandFor(project,type,{node,text,payload,applyAt:['request_review'].includes(type)?'immediate':undefined})});}
   async start(conversation,options){

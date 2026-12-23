@@ -32,6 +32,18 @@ async fn fixture_control(
     control: Value,
     sid: &str,
 ) -> (tempfile::TempDir, V2Service, String, Value, Arc<NoModel>) {
+    fixture_control_with(control, sid, false, false).await
+}
+
+/// `reasoning` attaches a verifiable reasoning artifact to the backend receipt and
+/// `actions_only` marks the saved payload, so the index and supply branches that
+/// the default fixture never reaches become observable.
+async fn fixture_control_with(
+    control: Value,
+    sid: &str,
+    reasoning: bool,
+    actions_only: bool,
+) -> (tempfile::TempDir, V2Service, String, Value, Arc<NoModel>) {
     let control = freeze_control(&control);
     let dir = tempfile::tempdir().unwrap();
     let store = V2Store::connect(&dir.path().join("s.sqlite"), &dir.path().join("data"))
@@ -72,6 +84,21 @@ async fn fixture_control(
         )
         .await
         .unwrap();
+    let reasoning_artifact = if reasoning {
+        Some(
+            store
+                .put_artifact(
+                    &pid,
+                    "output-reasoning-call.json",
+                    br#"{"invocation_id":"call","segments":[],"tool_trace":[]}"#,
+                    "application/json",
+                )
+                .await
+                .unwrap(),
+        )
+    } else {
+        None
+    };
     let mut artifact = output.clone();
     artifact["execution_capture"] = capture.clone();
     artifact["invocation_id"] = json!("call");
@@ -79,6 +106,16 @@ async fn fixture_control(
     artifact["control_sha256"] = control_artifact["sha256"].clone();
     let state = store.read(&pid).await.unwrap();
     let mut payload = json!({"run_id":"r","session_id":sid,"epoch":1,"output":artifact,"control":control,"model":null,"backend_receipt":{"text":"research result","native_session_id":"native","input_tokens":10,"output_tokens":2},"prepared":{"session":entity(&state,"sessions",sid),"run":state["runs"][0],"lab":capture,"statement_supply":[],"statement_unavailable":[],"memories":[]}});
+    if let Some(reasoning) = &reasoning_artifact {
+        payload["backend_receipt"]["reasoning_artifact_id"] = reasoning["id"].clone();
+        payload["backend_receipt"]["reasoning_sha256"] = reasoning["sha256"].clone();
+        payload["backend_receipt"]["reasoning_segments"] = json!(1);
+        payload["backend_receipt"]["tool_trace_entries"] = json!(0);
+        payload["backend_receipt"]["reasoning_truncated"] = json!(false);
+    }
+    if actions_only {
+        payload["actions_only"] = json!(true);
+    }
     store
         .mutate(&pid, "fixture.saved", None, |s| {
             s["usage"] = json!([{"id":"call","session_id":sid,"run_id":"r","state":"running"}]);
@@ -243,6 +280,127 @@ async fn harness_replay_after_commit() {
         .unwrap();
     assert_eq!(service.store.read(&pid).await.unwrap(), before);
     assert_eq!(service.store.events(&pid, 0).await.unwrap(), events);
+}
+
+#[tokio::test]
+async fn harness_replay_keeps_one_reasoning_index_row() {
+    let (_dir, service, pid, e, _backend) = fixture_control_with(
+        json!({"actions":[{"type":"send_feedback","summary":"progress","evidence_refs":[]}],"partner_continuation":{"decision":"wait","reason":"await instruction"}}),
+        "partner",
+        true,
+        false,
+    )
+    .await;
+    service
+        .store
+        .mutate(&pid, "invocation.committed", None, |s| {
+            apply_saved_output(s, &e)
+        })
+        .await
+        .unwrap();
+    let committed = service.store.read(&pid).await.unwrap();
+    assert_eq!(array(&committed, "reasoning_traces").len(), 1);
+    assert_eq!(committed["reasoning_traces"][0]["invocation_id"], "call");
+    assert_eq!(
+        committed["reasoning_traces"][0]["artifact_id"],
+        e["payload"]["backend_receipt"]["reasoning_artifact_id"]
+    );
+    let events = service.store.events(&pid, 0).await.unwrap();
+    service
+        .store
+        .mutate(&pid, "invocation.committed", None, |s| {
+            apply_saved_output(s, &e)
+        })
+        .await
+        .unwrap();
+    let replayed = service.store.read(&pid).await.unwrap();
+    assert_eq!(
+        array(&replayed, "reasoning_traces").len(),
+        1,
+        "replay must not duplicate the reasoning index"
+    );
+    assert_eq!(replayed, committed);
+    assert_eq!(service.store.events(&pid, 0).await.unwrap(), events);
+}
+
+#[tokio::test]
+async fn superseded_output_keeps_historical_evidence_without_advancing_current_delivery() {
+    for dispatched in [true, false] {
+        let (_dir, service, pid, saved, _) =
+            fixture_control_with(json!({"actions":[]}), "partner", true, false).await;
+        let old_generation = json!({"run_id":"r","session_id":"partner","native_session_id":"native","assignment_epoch":1});
+        let current_generation = json!({"run_id":"r","session_id":"partner","native_session_id":"replacement-native","assignment_epoch":2});
+        service.store.mutate(&pid, "fixture.superseded", None, |state| {
+            let session = entity_mut(state, "sessions", "partner")?;
+            session["current_invocation_id"] = json!("replacement");
+            session["native_session_id"] = json!("replacement-native");
+            session["memory_delivery_generation"] = current_generation.clone();
+            session["memory_delivery_pin_hash"] = json!("replacement-pins");
+            let usage = entity_mut(state, "usage", "call")?;
+            usage["dispatch_started"] = json!(dispatched);
+            usage["host_memory_input"] = json!({"generation":old_generation,"pin_hash":"old-pins","responses":[{"request_id":"request","receipt_id":"receipt","status":"ok"}]});
+            push(state,"memory_requests",json!({"id":"request","session_id":"partner","state":"prepared","prepared_invocation_id":"call"}));
+            push(state,"memory_read_receipts",json!({"id":"receipt","receipt_id":"receipt","request_id":"request","prepared_invocation_id":"call","session_id":"partner","run_id":"r","generation":old_generation,"native_session_id":"native","delivery_state":"prepared"}));
+            Ok(Value::Null)
+        }).await.unwrap();
+
+        commit(&service, &pid, &saved).await.unwrap();
+        let committed = service.store.read(&pid).await.unwrap();
+        let session = entity(&committed, "sessions", "partner").unwrap();
+        assert_eq!(session["memory_delivery_generation"], current_generation);
+        assert_eq!(session["memory_delivery_pin_hash"], "replacement-pins");
+        assert_eq!(session["current_invocation_id"], "replacement");
+        assert_eq!(committed["invocation_records"][0]["status"], "stale");
+        assert_eq!(
+            array(&committed, "reasoning_traces").len(),
+            usize::from(dispatched)
+        );
+        if dispatched {
+            assert_eq!(committed["reasoning_traces"][0]["stale"], true);
+        }
+        let receipt = &committed["memory_read_receipts"][0];
+        assert_eq!(receipt["native_session_id"], "native");
+        assert_eq!(receipt["generation"], old_generation);
+        assert_eq!(
+            receipt["delivery_state"],
+            if dispatched { "supplied" } else { "prepared" }
+        );
+        assert_eq!(receipt["historical_only"] == true, dispatched);
+
+        commit(&service, &pid, &saved).await.unwrap();
+        assert_eq!(service.store.read(&pid).await.unwrap(), committed);
+    }
+}
+
+#[tokio::test]
+async fn harness_actions_only_commit_writes_no_reasoning_index() {
+    let (_dir, service, pid, e, _backend) = fixture_control_with(
+        json!({"actions":[{"type":"send_feedback","summary":"progress","evidence_refs":[]}],"partner_continuation":{"decision":"wait","reason":"await instruction"}}),
+        "partner",
+        true,
+        true,
+    )
+    .await;
+    service
+        .store
+        .mutate(&pid, "invocation.committed", None, |s| {
+            apply_saved_output(s, &e)
+        })
+        .await
+        .unwrap();
+    let s = service.store.read(&pid).await.unwrap();
+    assert_eq!(s["invocation_records"][0]["status"], "committed");
+    assert_eq!(
+        array(&s, "reasoning_traces").len(),
+        0,
+        "an actions-only commit must not index a reasoning artifact"
+    );
+    assert!(
+        !array(&s, "nodes")
+            .iter()
+            .any(|node| node["invocation_id"] == "call"),
+        "an actions-only commit must not record a turn output"
+    );
 }
 
 #[tokio::test]
@@ -527,6 +685,16 @@ async fn harness_fault_matrix_before_output_does_not_reconstruct_model_calls() {
         assert_eq!(s["runs"][0]["outstanding_cancellation"], true);
         assert_eq!(array(&s, "invocation_records").len(), 0);
         assert_eq!(array(&s, "action_receipts").len(), 0);
+        assert_eq!(
+            array(&s, "reasoning_traces").len(),
+            0,
+            "a call that never produced output must not index a reasoning artifact"
+        );
+        let events = service.store.events(pid, 0).await.unwrap();
+        assert!(
+            events.iter().any(|event| event["type"] == "fixture.crash"),
+            "public events written before the failure stay visible"
+        );
         assert_eq!(backend.0.load(Ordering::SeqCst), 0);
         if phase != "legacy_reserved" {
             assert_eq!(entity(&s, "sessions", "partner").unwrap()["state"], "lost");

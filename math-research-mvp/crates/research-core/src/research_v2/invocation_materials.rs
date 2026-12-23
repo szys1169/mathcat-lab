@@ -22,6 +22,16 @@ pub(super) async fn prepare(
         let result=async {
             action_policy::authorize_session_action(&state,&sid,a)?;
             match a["type"].as_str().unwrap_or_default(){
+                "submit_memory_reuse"=>{
+                    let input=serde_json::from_value(a["submission"].clone())?;
+                    let basis=super::memory_reuse::prepare_condition_basis(service,project,&input).await?;
+                    Ok(json!({"condition_basis":basis}))
+                },
+                "register_experiment"=>{
+                    let submission = serde_json::from_value(a["submission"].clone())?;
+                    let experiment = super::memory_experiments::prepare_experiment(service,project,&submission).await?;
+                    Ok(json!({"experiment":experiment}))
+                },
                 "submit_candidate"=>{
                     let proof=if let Some(path)=a["proof_path"].as_str(){read_workspace_text(workspace,path).await?}else{a["proof"].as_str().unwrap_or_default().to_owned()};
                     if proof.trim().is_empty(){return Err(err("CONTROL_INVALID","提交需要完整证明正文或有效 proof_path"));}
@@ -89,6 +99,13 @@ pub(super) async fn verify(service: &V2Service, project: &str, p: &Value) -> V2R
         }
     }
     for m in array(p, "materials") {
+        for basis in array(m, "condition_basis") {
+            records.extend(array(basis, "artifact_refs").iter().cloned());
+        }
+
+        for reference in array(&m["experiment"], "artifact_refs") {
+            records.push(reference.clone());
+        }
         for key in ["proof_artifact", "snapshot"] {
             if m[key].is_object() {
                 records.push(m[key].clone());

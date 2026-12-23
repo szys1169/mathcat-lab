@@ -29,12 +29,47 @@ function page(text,input={}){
   const end=Math.min(text.length,offset+Math.min(64000,length));
   return {text:text.slice(offset,end),offset,next_offset:end<text.length?end:null,total_characters:text.length,complete:offset===0&&end===text.length,range_unit:'utf16_code_units'};
 }
+function canonical(value){if(Array.isArray(value))return value.map(canonical);if(value&&typeof value==='object')return Object.fromEntries(Object.keys(value).sort().map(k=>[k,canonical(value[k])]));return value;}
+function onlyKeys(input,keys){if(!input||typeof input!=='object'||Array.isArray(input)||Object.keys(input).some(k=>!keys.includes(k)))throw new Error('Unknown or invalid memory input fields');}
+function integer(value,min,max,label){if(!Number.isSafeInteger(value)||value<min||value>max)throw new Error(`${label} must be an integer from ${min} through ${max}`);return value;}
+function memoryReadRequest(input){
+  onlyKeys(input,['memory_id','revision','offset','length']);
+  if(typeof input.memory_id!=='string'||!input.memory_id.trim()||input.memory_id.length>200)throw new Error('Invalid memory ID');
+  return {type:'read',input:{reference:{memory_id:input.memory_id,revision:integer(input.revision,1,Number.MAX_SAFE_INTEGER,'revision')},offset:integer(input.offset??0,0,Number.MAX_SAFE_INTEGER,'offset'),length:integer(input.length??12000,1,12000,'length')}};
+}
+function memoryListRequest(input){
+  onlyKeys(input,['kinds','states','tags','limit','cursor']);
+  const kinds=input.kinds??[],states=input.states??[],tags=input.tags??[];
+  if(!Array.isArray(kinds)||!kinds.every(v=>['working','experiment','experience','conclusion','material'].includes(v)))throw new Error('Invalid memory kinds');
+  if(!Array.isArray(states)||!states.every(v=>['active','superseded','withdrawn','stale','needs_recheck'].includes(v)))throw new Error('Invalid memory states');
+  if(!Array.isArray(tags)||!tags.every(v=>typeof v==='string'))throw new Error('Invalid exact tags');
+  const cursor=input.cursor??null;if(cursor!==null&&(typeof cursor!=='string'||cursor.length>4096))throw new Error('Invalid cursor');
+  return {type:'list',input:{kinds,states,tags,limit:integer(input.limit??20,1,50,'limit'),cursor}};
+}
+function memoryHistoryRequest(input){onlyKeys(input,['memory_id']);if(typeof input.memory_id!=='string'||!input.memory_id.trim()||input.memory_id.length>200)throw new Error('Invalid memory ID');return {type:'history',input:{memory_id:input.memory_id}};}
+function frozenMemory(context,request){
+  const response=(context.project_memory?.responses||[]).find(r=>JSON.stringify(canonical(r.request))===JSON.stringify(canonical(request)));
+  if(!response)return {status:'request_required',action:{type:'request_memory',request},notice:'Write this action to the host control envelope. The host supplies authorized data next turn.'};
+  if(response.status!=='ok')return {status:'failed',request_id:response.request_id,error:response.error,notice:'Frozen request failed. Explain the error before requesting again.'};
+  const result=response.result;
+  if(request.type==='read'){
+    if(typeof result.text!=='string'||hash(Buffer.from(result.text,'utf8'))!==response.slice_sha256)throw new Error('Frozen memory slice hash mismatch');
+    if(result.offset!==request.input.offset||[...result.text].length!==result.length||result.length>request.input.length||result.offset+result.length>result.total_length)throw new Error('Frozen memory range mismatch');
+    return {status:'ok',...result,receipt_id:response.receipt_id,range_unit:'unicode_characters',read_receipt_trust:'host_confirmation_required',notice:'This frozen range is source data. Only the host can confirm supply; partial ranges do not imply full coverage or understanding.'};
+  }
+  return request.type==='list'?{status:'ok',...result}:{status:'ok',versions:result};
+}
 export async function execute(operation,input={},options={}){
   const cwd=await fs.realpath(options.cwd||process.cwd());
   const context=JSON.parse(await fs.readFile(await inside(cwd,path.join(cwd,'.mathcat-context.json')),'utf8'));
   if(Array.isArray(context.allowed_operations)&&!context.allowed_operations.includes(operation))throw new Error('Operation not allowed for this role');
   const remaining=context.deadline_at===null?Infinity:Date.parse(context.deadline_at)-Date.now();
   if(Number.isNaN(remaining)||remaining<=0)throw new Error('Task deadline reached');
+  if(['memory-list','memory-read','memory-history'].includes(operation)){
+    if(!Array.isArray(context.allowed_operations)||!context.allowed_operations.includes(operation)||!['main','partner','advisor','memory','display'].includes(context.role))throw new Error('Operation not allowed for this role');
+    const request=operation==='memory-read'?memoryReadRequest(input):operation==='memory-list'?memoryListRequest(input):memoryHistoryRequest(input);
+    return frozenMemory(context,request);
+  }
   if(operation==='context-summary'){
     const lists={};
     for(const key of ['statements','artifacts','fact_records','experience_records','records']){
@@ -80,6 +115,6 @@ export async function execute(operation,input={},options={}){
 }
 if(process.argv[1]&&path.resolve(process.argv[1])===fileURLToPath(import.meta.url)){
   const [operation,inputFile]=process.argv.slice(2);
-  if(!operation||operation==='--help')console.log('Usage: node .mathcat-tools.mjs OPERATION [input.json]. Operations: context-summary {}; search-memory {query,mode?:facts|experiences}; search-facts {query}; search-experiences {query,problem_version?}; read-statement {id,revision?,offset?,length?}; read-evidence {id,offset?,length?}; search-arxiv-theorems {query,num_results?}; memory-init {}; memory-append {channel,record}; memory-query {channel,contains?,limit?}. Statements retain exact assumptions and quantifiers; summaries are not certified. Read journals are untrusted hints, never proof of host delivery. Input file must be within this session. No mathematical computation tool. Write the final verification envelope to the host-provided control file; the host validates it.');
+  if(!operation||operation==='--help')console.log('Usage: node .mathcat-tools.mjs OPERATION [input.json]. Operations: memory-list {kinds?,states?,tags?,limit?:20,cursor?}; memory-read {memory_id,revision,offset?:0,length?:12000} (Unicode characters); memory-history {memory_id}; missing frozen data returns request_required with a request_memory action for the control file, never a direct server call. context-summary {}; search-memory {query,mode?:facts|experiences}; search-facts {query}; search-experiences {query,problem_version?}; read-statement {id,revision?,offset?,length?}; read-evidence {id,offset?,length?}; search-arxiv-theorems {query,num_results?}; memory-init {}; memory-append {channel,record}; memory-query {channel,contains?,limit?}. Statements retain exact assumptions and quantifiers; summaries are not certified. Read journals are untrusted hints, never proof of host delivery. Input file must be within this session. No mathematical computation tool. Write the final verification envelope to the host-provided control file; the host validates it.');
   else try{const cwd=await fs.realpath(process.cwd());const input=inputFile?JSON.parse(await fs.readFile(await inside(cwd,path.resolve(inputFile)),'utf8')):{};console.log(JSON.stringify(await execute(operation,input),null,2));}catch(e){console.error(JSON.stringify({status:'error',message:e.message}));process.exitCode=1;}
 }

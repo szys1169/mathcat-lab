@@ -6,6 +6,10 @@
 )]
 
 use async_trait::async_trait;
+use research_domain::research_v2::{
+    EVENT_REASONING_COMPLETED, EVENT_REASONING_DELTA, EVENT_TOOL_COMPLETED, EVENT_TOOL_STARTED,
+    SOURCE_PROVIDER_PUBLIC_SUMMARY,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{path::PathBuf, process::Stdio, time::Duration};
@@ -14,6 +18,8 @@ use tokio::{
     sync::mpsc,
 };
 use tokio_util::sync::CancellationToken;
+
+mod trace_redaction;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SessionBinding {
@@ -45,6 +51,75 @@ pub struct TurnOutput {
     pub output_tokens: Option<u64>,
     pub cached_input_tokens: Option<u64>,
     pub reconstructed: bool,
+    pub reasoning_segments: Vec<Value>,
+    pub tool_trace: Vec<Value>,
+    pub reasoning_truncated: bool,
+    pub tool_trace_truncated: bool,
+}
+
+/// Capture budget for provider reasoning text. The counter travels with the trace so the
+/// reader never has to thread a bare `usize` through the collector.
+struct TraceBudget {
+    reasoning_remaining: usize,
+}
+
+impl TraceBudget {
+    const REASONING_LIMIT: usize = 2 * 1024 * 1024;
+
+    const fn new() -> Self {
+        Self {
+            reasoning_remaining: Self::REASONING_LIMIT,
+        }
+    }
+}
+
+impl TurnOutput {
+    fn capture_trace(&mut self, event: &Value, budget: &mut TraceBudget) {
+        const TOOL_TRACE_LIMIT: usize = 500;
+        let order = self.reasoning_segments.len() + self.tool_trace.len();
+        match event["type"].as_str() {
+            Some(EVENT_REASONING_DELTA | EVENT_REASONING_COMPLETED) => {
+                let bytes = ["text", "summary"]
+                    .iter()
+                    .map(|field| event[*field].as_str().map_or(0, str::len))
+                    .sum::<usize>();
+                let Some(remaining) = budget.reasoning_remaining.checked_sub(bytes) else {
+                    budget.reasoning_remaining = 0;
+                    self.reasoning_truncated = true;
+                    return;
+                };
+                budget.reasoning_remaining = remaining;
+                self.reasoning_truncated |= event["truncated"] == true;
+                let kind = if event["type"] == EVENT_REASONING_DELTA {
+                    "delta"
+                } else {
+                    "completed"
+                };
+                self.reasoning_segments.push(json!({
+                    "item_id":event["item_id"], "order":order, "kind":kind,
+                    "text":event["text"], "summary":event["summary"]
+                }));
+            }
+            Some(EVENT_TOOL_STARTED | EVENT_TOOL_COMPLETED) => {
+                if self.tool_trace.len() >= TOOL_TRACE_LIMIT {
+                    self.tool_trace_truncated = true;
+                    return;
+                }
+                self.tool_trace_truncated |= event["truncated"] == true;
+                let mut entry = event.clone();
+                entry["order"] = json!(order);
+                if entry["status"].is_null() {
+                    entry["status"] = if event["type"] == EVENT_TOOL_STARTED {
+                        json!("started")
+                    } else {
+                        json!("completed")
+                    };
+                }
+                self.tool_trace.push(entry);
+            }
+            _ => {}
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -121,6 +196,15 @@ pub fn execution_overrides(
     Ok(args)
 }
 
+fn limit_public_field(mut text: String, truncated: &mut bool) -> String {
+    const FIELD_LIMIT: usize = 2000;
+    if let Some((end, _)) = text.char_indices().nth(FIELD_LIMIT) {
+        text.truncate(end);
+        *truncated = true;
+    }
+    text
+}
+
 /// Only public, allowlisted fields cross the executor boundary. Never forward raw JSONL.
 #[must_use]
 pub fn public_event(raw: &Value) -> Option<Value> {
@@ -140,12 +224,50 @@ pub fn public_event(raw: &Value) -> Option<Value> {
         "agent_message" => Some(
             json!({"type":if kind == "item.completed" {"message.completed"} else {"message.delta"},"message_id":item["id"],"text":redact(item["text"].as_str().unwrap_or_default())}),
         ),
-        "reasoning" => Some(
-            json!({"type":"activity.delta","message_id":item["id"],"text":redact(item["text"].as_str().unwrap_or_default()),"source":"provider_public_summary"}),
-        ),
-        "command_execution" | "mcp_tool_call" | "web_search" | "file_change" => Some(
-            json!({"type":if kind == "item.completed" {"tool.completed"} else {"tool.started"},"item_id":item["id"],"tool":item_kind,"status":item["status"],"exit_code":item["exit_code"]}),
-        ),
+        "reasoning" => {
+            let clean = |field: &str| {
+                item[field]
+                    .as_str()
+                    .filter(|text| !text.trim().is_empty())
+                    .map(redact)
+                    .map(|text| trace_redaction::text(&text))
+            };
+            let summary = clean("summary");
+            let text = clean("text").or_else(|| summary.clone())?;
+            let mut truncated = false;
+            let text = limit_public_field(text, &mut truncated);
+            let summary = summary.map(|summary| limit_public_field(summary, &mut truncated));
+            Some(
+                json!({"type":if kind == "item.completed" {EVENT_REASONING_COMPLETED} else {EVENT_REASONING_DELTA},
+                       "item_id":item["id"],"text":text,"summary":summary,
+                       "source":SOURCE_PROVIDER_PUBLIC_SUMMARY,"truncated":truncated}),
+            )
+        }
+        "command_execution" | "mcp_tool_call" | "web_search" | "file_change" => {
+            let mut event = json!({"type":if kind == "item.completed" {EVENT_TOOL_COMPLETED} else {EVENT_TOOL_STARTED},
+                "item_id":item["id"],"tool":item_kind,"status":item["status"],"exit_code":item["exit_code"]});
+            let fields: &[(&str, &str)] = match item_kind {
+                "command_execution" => &[("command", "command")],
+                "web_search" => &[("query", "query")],
+                "mcp_tool_call" => &[("tool", "tool_name"), ("server", "server")],
+                _ => &[],
+            };
+            let mut truncated = false;
+            for (input, output) in fields {
+                if let Some(value) = item[*input].as_str() {
+                    let value = match *input {
+                        "command" => trace_redaction::command(value),
+                        "query" => trace_redaction::query(value),
+                        _ => trace_redaction::text(&redact(value)),
+                    };
+                    event[*output] = json!(limit_public_field(value, &mut truncated));
+                }
+            }
+            if truncated {
+                event["truncated"] = json!(true);
+            }
+            Some(event)
+        }
         _ => None,
     }
 }
@@ -216,6 +338,11 @@ struct EventItem {
     #[serde(rename = "type")]
     kind: Value,
     text: Value,
+    summary: Value,
+    query: Value,
+    command: Value,
+    tool: Value,
+    server: Value,
     status: Value,
     exit_code: Value,
 }
@@ -233,6 +360,11 @@ impl<'de> Deserialize<'de> for EventItem {
             #[serde(rename = "type")]
             Kind,
             Text,
+            Summary,
+            Query,
+            Command,
+            Tool,
+            Server,
             Status,
             ExitCode,
             #[serde(other)]
@@ -247,6 +379,8 @@ impl<'de> Deserialize<'de> for EventItem {
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<EventItem, A::Error> {
                 let mut ids = Vec::<Value>::new();
                 let (mut kind, mut text, mut status, mut exit_code) = (None, None, None, None);
+                let mut summary = None;
+                let (mut query, mut command, mut tool, mut server) = (None, None, None, None);
                 while let Some(field) = map.next_key::<Field>()? {
                     let (slot, name) = match field {
                         Field::Id => {
@@ -258,6 +392,11 @@ impl<'de> Deserialize<'de> for EventItem {
                         }
                         Field::Kind => (&mut kind, "type"),
                         Field::Text => (&mut text, "text"),
+                        Field::Summary => (&mut summary, "summary"),
+                        Field::Query => (&mut query, "query"),
+                        Field::Command => (&mut command, "command"),
+                        Field::Tool => (&mut tool, "tool"),
+                        Field::Server => (&mut server, "server"),
                         Field::Status => (&mut status, "status"),
                         Field::ExitCode => (&mut exit_code, "exit_code"),
                         Field::Other => {
@@ -288,6 +427,11 @@ impl<'de> Deserialize<'de> for EventItem {
                     id: ids.into_iter().next().unwrap_or_default(),
                     kind,
                     text: text.unwrap_or_default(),
+                    summary: summary.unwrap_or_default(),
+                    query: query.unwrap_or_default(),
+                    command: command.unwrap_or_default(),
+                    tool: tool.unwrap_or_default(),
+                    server: server.unwrap_or_default(),
                     status: status.unwrap_or_default(),
                     exit_code: exit_code.unwrap_or_default(),
                 })
@@ -552,6 +696,9 @@ impl V2Backend for CodexV2Backend {
         // Existing user authentication is retained. No danger/approval-bypass flags are introduced.
         command.args(&model_args);
         command.arg("--config").arg("web_search=\"live\"");
+        command
+            .arg("--config")
+            .arg("show_raw_agent_reasoning=false");
         if let Some(id) = &request.binding.native_session_id {
             command.arg("--").arg(id);
         }
@@ -601,6 +748,7 @@ impl V2Backend for CodexV2Backend {
         let reading = async {
             let mut reader = BufReader::new(stdout);
             let mut output = TurnOutput::default();
+            let mut trace_budget = TraceBudget::new();
             let spool_directory = request
                 .binding_path
                 .parent()
@@ -667,6 +815,7 @@ impl V2Backend for CodexV2Backend {
                     output.text.push_str(&redact(text));
                 }
                 if let Some(event) = public_event(&raw) {
+                    output.capture_trace(&event, &mut trace_budget);
                     let _ = events.send(event).await;
                 }
             }
@@ -707,6 +856,172 @@ impl V2Backend for CodexV2Backend {
 mod tests {
     use super::*;
 
+    #[test]
+    fn reasoning_item_maps_to_reasoning_event() {
+        for (kind, expected) in [
+            ("item.updated", "reasoning.delta"),
+            ("item.completed", "reasoning.completed"),
+        ] {
+            let event = public_event(&json!({
+                "type": kind,
+                "item": {"id":"item_3", "type":"reasoning", "text":"Check the boundary case."}
+            }));
+            assert_eq!(
+                event,
+                Some(json!({
+                    "type":expected, "item_id":"item_3", "text":"Check the boundary case.",
+                    "summary":null, "source":"provider_public_summary", "truncated":false
+                }))
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    async fn run_fixture(stream: &str) -> (TurnOutput, Vec<Value>) {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let directory = tempfile::tempdir().unwrap();
+        let command = directory.path().join("fixture");
+        std::fs::write(&command, "#!/bin/sh\ncat >/dev/null\ncat \"$0.jsonl\"\n").unwrap();
+        std::fs::set_permissions(&command, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(command.with_extension("jsonl"), stream).unwrap();
+        let backend = CodexV2Backend { command };
+        let request = TurnRequest {
+            binding: SessionBinding {
+                project_id: "project".into(),
+                session_id: "session".into(),
+                role: "main".into(),
+                model: None,
+                reasoning_effort: None,
+                workspace: directory.path().into(),
+                problem_version: 1,
+                native_session_id: None,
+            },
+            prompt: "Use the offline fixture.".into(),
+            timeout_seconds: 10,
+            binding_path: directory.path().join("binding.json"),
+            control_path: None,
+        };
+        let (sender, mut receiver) = mpsc::channel(32);
+        let (output, public) = tokio::join!(
+            backend.run_turn(request, sender, CancellationToken::new()),
+            async {
+                let mut public = Vec::new();
+                while let Some(event) = receiver.recv().await {
+                    public.push(event);
+                }
+                public
+            }
+        );
+        (output.unwrap(), public)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reasoning_summary_used_when_text_missing_and_empty_items_are_skipped() {
+        let (_, events) = run_fixture(include_str!(
+            "../tests/fixtures/codex-reasoning-and-tools.jsonl"
+        ))
+        .await;
+        let reasoning: Vec<_> = events
+            .iter()
+            .filter(|event| event["source"] == "provider_public_summary")
+            .map(|event| event["text"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            reasoning,
+            [
+                "Check the base case.",
+                "The base case follows by evaluation.",
+                "Check the induction step."
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn tool_event_keeps_query_command_and_mcp_identity() {
+        let (_, events) = run_fixture(include_str!(
+            "../tests/fixtures/codex-reasoning-and-tools.jsonl"
+        ))
+        .await;
+        let tools: Vec<_> = events
+            .iter()
+            .filter(|event| event["type"] == "tool.completed")
+            .collect();
+        assert_eq!(tools.len(), 3);
+        assert_eq!(tools[0]["item_id"], "item_2");
+        assert_eq!(tools[0]["query"], "finite sum identity");
+        assert_eq!(tools[1]["command"], "rg lemma ./notes.md");
+        assert_eq!(tools[2]["tool_name"], "lookup");
+        assert_eq!(tools[2]["server"], "math");
+        assert!(!json!(tools).to_string().contains("private"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn turn_output_collects_segments_and_tool_trace() {
+        let (turn, _) = run_fixture(include_str!(
+            "../tests/fixtures/codex-reasoning-and-tools.jsonl"
+        ))
+        .await;
+        assert_eq!(turn.text, "The base case holds.");
+        assert_eq!(turn.reasoning_segments.len(), 3);
+        assert_eq!(turn.reasoning_segments[0]["kind"], "delta");
+        assert_eq!(turn.reasoning_segments[1]["item_id"], "item_0");
+        assert_eq!(
+            turn.reasoning_segments[1]["text"],
+            "The base case follows by evaluation."
+        );
+        assert_eq!(turn.tool_trace.len(), 3);
+        assert_eq!(turn.tool_trace[0]["order"], 3);
+        assert_eq!(turn.tool_trace[0]["status"], "completed");
+        assert_eq!(turn.tool_trace[0]["query"], "finite sum identity");
+        assert!(!turn.reasoning_truncated);
+        assert!(!turn.tool_trace_truncated);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn turn_output_truncates_at_limits_without_dropping_public_events() {
+        use std::fmt::Write as _;
+
+        let mut stream = String::from("{\"type\":\"turn.started\"}\n");
+        for index in 0..501 {
+            writeln!(
+                stream,
+                "{}",
+                json!({"type":"item.completed","item":{
+                    "id":format!("item_{index}"),"type":"reasoning","text":"界".repeat(2000)
+                }})
+            )
+            .unwrap();
+            writeln!(
+                stream,
+                "{}",
+                json!({"type":"item.completed","item":{
+                    "id":format!("tool_{index}"),"type":"command_execution","command":"pwd"
+                }})
+            )
+            .unwrap();
+        }
+        stream.push_str("{\"type\":\"turn.completed\"}\n");
+
+        let (turn, public) = run_fixture(&stream).await;
+        assert_eq!(turn.reasoning_segments.len(), 349);
+        assert!(turn.reasoning_truncated);
+        assert_eq!(turn.tool_trace.len(), 500);
+        assert!(turn.tool_trace_truncated);
+        assert_eq!(
+            public
+                .iter()
+                .filter(|event| event["type"] == "reasoning.completed")
+                .count(),
+            501
+        );
+        assert_eq!(turn.text, "");
+    }
+
     #[tokio::test]
     async fn web_search_duplicate_executor_id_preserves_lifecycle_id_without_claiming_completion() {
         let directory = tempfile::tempdir().unwrap();
@@ -744,7 +1059,7 @@ mod tests {
     async fn web_search_duplicate_id_spills_and_skips_private_payload() {
         let directory = tempfile::tempdir().unwrap();
         let raw = format!(
-            "{{\"type\":\"item.completed\",\"item\":{{\"id\":\"item_5\",\"type\":\"web_search\",\"id\":\"exec-repro\",\"query\":\"{}\"}}}}\n",
+            "{{\"type\":\"item.completed\",\"item\":{{\"id\":\"item_5\",\"type\":\"web_search\",\"id\":\"exec-repro\",\"results\":[\"{}\"]}}}}\n",
             "private payload ".repeat(EVENT_MEMORY_LIMIT / 8)
         );
         let mut reader = BufReader::new(raw.as_bytes());
@@ -851,6 +1166,8 @@ mod tests {
     #[test]
     fn public_stream_drops_tool_payload_and_secret_lines() {
         let event = public_event(&json!({"type":"item.completed","item":{"type":"command_execution","command":"echo sk-secret","aggregated_output":"private","status":"completed","exit_code":0}})).unwrap();
+        // The command stays visible after argument redaction. Raw stdout remains excluded.
+        assert_eq!(event["command"], "echo '[REDACTED]'");
         assert!(!event.to_string().contains("private"));
         assert!(!event.to_string().contains("sk-secret"));
         assert_eq!(
@@ -858,6 +1175,157 @@ mod tests {
             "ok\n[敏感字段已隐藏]\nproof"
         );
     }
+
+    #[test]
+    fn command_arg_level_redaction_hides_keyed_and_unkeyed_credentials() {
+        let raw = concat!(
+            "curl --token=fixture-token --api-key 'fixture api key' ",
+            "-H 'Authorization: Bearer fixture-bearer' -u fixture-user:fixture-password ",
+            r"https://fixture:fixture-url-secret@example.org/path?access_token=fixture-query\&page=2"
+        );
+        let event = public_event(&json!({
+            "type":"item.started","item":{"type":"command_execution","command":raw}
+        }))
+        .unwrap();
+        let command = event["command"].as_str().unwrap();
+        for private in [
+            "fixture-token",
+            "fixture api key",
+            "fixture-bearer",
+            "fixture-password",
+            "fixture-url-secret",
+            "fixture-query",
+        ] {
+            assert!(
+                !command.contains(private),
+                "{private} appeared in {command}"
+            );
+        }
+        for shape in [
+            "curl",
+            "--token=",
+            "--api-key",
+            "Authorization: Bearer",
+            "-u",
+            "https://",
+            "example.org/path?access_token=",
+            "page=2",
+        ] {
+            assert!(command.contains(shape), "{shape} missing from {command}");
+        }
+    }
+
+    #[test]
+    fn redaction_runs_before_public_field_truncation() {
+        let command = format!(
+            "curl --token={} --silent {}",
+            "x".repeat(4000),
+            "界".repeat(3000)
+        );
+        let event = public_event(&json!({
+            "type":"item.started","item":{"type":"command_execution","command":command}
+        }))
+        .unwrap();
+        let published = event["command"].as_str().unwrap();
+        assert!(published.contains("--silent"));
+        assert!(!published.contains("xxxxxxxx"));
+        assert_eq!(published.chars().count(), 2000);
+        assert_eq!(event["truncated"], true);
+    }
+
+    #[test]
+    fn command_unparsable_falls_back_to_shape_only() {
+        let event = public_event(&json!({
+            "type":"item.started","item":{
+                "type":"command_execution","command":"/private/example/curl --token 'fixture secret with spaces"
+            }
+        })).unwrap();
+        assert_eq!(event["command"], "curl [2 arguments hidden]");
+    }
+
+    #[test]
+    fn web_query_redacts_credential_values_without_losing_search_terms() {
+        let event = public_event(&json!({
+            "type":"item.completed","item":{
+                "type":"web_search",
+                "query":"finite sums Authorization: Bearer fixture-one TOKEN_VALUE=fixture-two"
+            }
+        }))
+        .unwrap();
+        let query = event["query"].as_str().unwrap();
+        assert!(query.contains("finite sums"));
+        assert!(query.contains("Bearer"));
+        assert!(query.contains("TOKEN_VALUE="));
+        assert!(!query.contains("fixture-"));
+    }
+    #[test]
+    fn reasoning_text_redacts_values_without_destroying_ordinary_prose() {
+        // Break caught: prose-level shlex parsing replaces whole sentences or mangles apostrophes.
+        let prose = "Euler's identity: e^{iπ} + 1 = 0. It's fine; “quotes” stay.";
+        let event = public_event(&json!({
+            "type":"item.completed","item":{"type":"reasoning","id":"item_1",
+                "text":format!("{prose}\nTOKEN_VALUE=fixture-inline-secret")}
+        }))
+        .unwrap();
+        let published = event["text"].as_str().unwrap();
+        assert!(published.starts_with(prose), "{published}");
+        assert!(!published.contains("fixture-inline-secret"), "{published}");
+    }
+
+    #[test]
+    fn reasoning_text_and_summary_redact_unkeyed_values_and_url_userinfo() {
+        // Break caught: only line-level redact() runs, so keyed values or userinfo survive.
+        let event = public_event(&json!({
+            "type":"item.completed","item":{"type":"reasoning","id":"item_1",
+                "text":"TOKEN_VALUE=fixture-reasoning-secret stays here",
+                "summary":"see https://fixture:fixture-summary-secret@example.org/notes"}
+        }))
+        .unwrap();
+        let published = event.to_string();
+        assert!(
+            !published.contains("fixture-reasoning-secret"),
+            "{published}"
+        );
+        assert!(!published.contains("fixture-summary-secret"), "{published}");
+        assert!(published.contains("TOKEN_VALUE="));
+        assert!(published.contains("example.org/notes"));
+    }
+
+    #[test]
+    fn tool_fields_are_redacted_and_truncated() {
+        // Break caught: tool_name/server bypass parameter-level redaction and escape the 2000 limit.
+        let event = public_event(&json!({
+            "type":"item.completed","item":{"type":"mcp_tool_call","id":"item_2",
+                "tool":"search TOKEN_VALUE=fixture-tool-secret",
+                "server":"https://fixture:fixture-server-secret@example.org/mcp"}
+        }))
+        .unwrap();
+        let published = event.to_string();
+        assert!(!published.contains("fixture-tool-secret"), "{published}");
+        assert!(!published.contains("fixture-server-secret"), "{published}");
+        assert!(event["tool_name"].as_str().unwrap().contains("search"));
+        assert!(
+            event["server"]
+                .as_str()
+                .unwrap()
+                .contains("example.org/mcp")
+        );
+        let bearer = public_event(&json!({
+            "type":"item.completed","item":{"type":"mcp_tool_call","id":"item_4",
+                "tool":"Bearer fixture-bearer-secret","server":"local"}
+        }))
+        .unwrap();
+        assert!(!bearer.to_string().contains("fixture-bearer-secret"));
+
+        let long = format!("mcp__server__{}", "界".repeat(2500));
+        let event = public_event(&json!({
+            "type":"item.completed","item":{"type":"mcp_tool_call","id":"item_3","tool":long,"server":"local"}
+        }))
+        .unwrap();
+        assert_eq!(event["tool_name"].as_str().unwrap().chars().count(), 2000);
+        assert_eq!(event["truncated"], true);
+    }
+
     #[tokio::test]
     async fn persistent_binding_survives_backend_reconstruction_and_rejects_wrong_project() {
         let temp = tempfile::tempdir().unwrap();

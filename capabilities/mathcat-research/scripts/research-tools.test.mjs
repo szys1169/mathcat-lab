@@ -30,3 +30,41 @@ test('role view reads only scoped exact sources and reports role', async t => {
   context.artifacts=[{id:'escape',path:path.join(evidence,'escape'),sha256:hash('outside')}]; await save();
   await assert.rejects(execute('read-evidence',{id:'escape'},{cwd:root}),/escaped/);
 });
+
+test('memory-read uses only frozen Unicode ranges or requests host delivery', async t => {
+  const root=await fs.mkdtemp(path.join(os.tmpdir(),'mathcat-memory-'));
+  t.after(()=>fs.rm(root,{recursive:true,force:true}));
+  const request={type:'read',input:{reference:{memory_id:'m',revision:2},offset:1,length:2}};
+  const result={reference:{memory_id:'m',revision:2},text:'🙂乙',offset:1,length:2,total_length:4,next_offset:3,body_hash:'exact-original-body-hash'};
+  const context={role:'partner',deadline_at:null,allowed_operations:['memory-read'],project_memory:{responses:[{request,status:'ok',result,receipt_id:'host-prepared',slice_sha256:hash('🙂乙')}]}};
+  const save=()=>fs.writeFile(path.join(root,'.mathcat-context.json'),JSON.stringify(context));await save();
+  const input={memory_id:'m',revision:2,offset:1,length:2};
+  const read=await execute('memory-read',input,{cwd:root});
+  assert.equal(read.text,'🙂乙');assert.equal(read.body_hash,'exact-original-body-hash');assert.equal(read.offset,1);
+  assert.equal(read.read_receipt_trust,'host_confirmation_required');
+  const missing=await execute('memory-read',{...input,offset:3},{cwd:root});
+  assert.equal(missing.status,'request_required');assert.deepEqual(missing.action,{type:'request_memory',request:{type:'read',input:{reference:{memory_id:'m',revision:2},offset:3,length:2}}});
+  await assert.rejects(execute('memory-read',{...input,path:'../outside'},{cwd:root}),/Unknown/);
+  await assert.rejects(execute('memory-read',{...input,length:12001},{cwd:root}),/12000/);
+  context.project_memory.responses[0].result.text='tampered';await save();
+  await assert.rejects(execute('memory-read',input,{cwd:root}),/hash mismatch/);
+  context.role='reviewer';context.allowed_operations=[];await save();
+  await assert.rejects(execute('memory-read',input,{cwd:root}),/not allowed/);
+  await assert.rejects(fs.stat(path.join(root,'.mathcat-evidence-reads.jsonl')),/ENOENT/);
+});
+
+test('memory-list and history match exact frozen requests and preserve explicit failures',async t=>{
+  const root=await fs.mkdtemp(path.join(os.tmpdir(),'mathcat-catalog-'));t.after(()=>fs.rm(root,{recursive:true,force:true}));
+  const list={type:'list',input:{kinds:[],states:[],tags:[],limit:20,cursor:null}};
+  const history={type:'history',input:{memory_id:'m'}};
+  const context={role:'main',deadline_at:null,allowed_operations:['memory-list','memory-history'],project_memory:{responses:[{request:list,status:'ok',result:{items:[{memory_id:'m',title:'safe source'}],catalog_revision:7,next_cursor:'next'}},{request:history,status:'ok',result:[{memory_id:'m',revision:1},{memory_id:'m',revision:2}]},{request:{type:'list',input:{...list.input,cursor:'obsolete'}},status:'failed',error:{code:'MEMORY_CURSOR_STALE',message:'Restart from first page.'}}]}};
+  await fs.writeFile(path.join(root,'.mathcat-context.json'),JSON.stringify(context));
+  assert.equal((await execute('memory-list',{}, {cwd:root})).items[0].title,'safe source');
+  assert.equal((await execute('memory-history',{memory_id:'m'},{cwd:root})).versions.length,2);
+  const next=await execute('memory-list',{cursor:'next'},{cwd:root});assert.equal(next.status,'request_required');assert.equal(next.action.request.input.cursor,'next');
+  const failed=await execute('memory-list',{cursor:'obsolete'},{cwd:root});assert.equal(failed.status,'failed');assert.equal(failed.error.code,'MEMORY_CURSOR_STALE');assert.equal(failed.action,undefined);
+  await assert.rejects(execute('memory-list',{limit:51},{cwd:root}),/50/);
+  await assert.rejects(execute('memory-list',{query:'title search'},{cwd:root}),/Unknown/);
+  await assert.rejects(execute('memory-history',{memory_id:'m',project_id:'other'},{cwd:root}),/Unknown/);
+  const missing=await execute('memory-history',{memory_id:'../outside'},{cwd:root});assert.equal(missing.status,'request_required');
+});

@@ -65,6 +65,39 @@ pub(super) fn apply_one(
         return Ok(v);
     }
     match action["type"].as_str().unwrap_or_default() {
+        "request_memory" => {
+            let request = serde_json::from_value(action["request"].clone())?;
+            let action_id = digest(&format!("{}:{index}:{}", output["invocation_id"], action));
+            let request_id =
+                super::memory_delivery::queue_memory_request(state, p, &request, &action_id)?;
+            Ok(json!({"request_id":request_id}))
+        }
+        "propose_memory_experience" => {
+            lab::propose_memory_experience_at(state, sid, action, output, &now())
+        }
+        "register_experiment" => {
+            let action_id = digest(&format!("{}:{index}:{}", output["invocation_id"], action));
+            let reference = super::memory_experiments::apply_experiment(
+                state,
+                p,
+                &material["experiment"],
+                &action_id,
+            )?;
+            Ok(json!({"reference":reference}))
+        }
+        "submit_memory_reuse" => {
+            let input: research_domain::project_memory::ReuseSubmission =
+                serde_json::from_value(action["submission"].clone())?;
+            let action_id = digest(&format!("{}:{index}:{}", output["invocation_id"], action));
+            let record = super::memory_reuse::submit_reuse_prepared(
+                state,
+                p,
+                &input,
+                &action_id,
+                &material["condition_basis"],
+            )?;
+            Ok(json!({"reuse":record}))
+        }
         "record_finding" => proof_tree23::apply_frozen_finding(
             state,
             run,
@@ -156,12 +189,78 @@ fn submit_candidate(state: &mut Value, p: &Value, action: &Value, index: usize) 
             "引用材料必须是本项目已有artifact ID",
         ));
     }
+    let reuse_ids = action
+        .get("memory_reuse_ids")
+        .cloned()
+        .unwrap_or_else(|| json!([]));
+    if reuse_ids
+        .as_array()
+        .is_none_or(|items| items.iter().any(|item| !item.is_string()))
+    {
+        return Err(err(
+            "MEMORY_REUSE_INVALID",
+            "memory_reuse_ids 必须是复用记录 ID 的字符串数组",
+        ));
+    }
+    let author = entity(state, "sessions", session_id)
+        .ok_or_else(|| err("NOT_FOUND", "Author session unavailable."))?;
+    let task_id = author["task_id"].clone();
+    let memory_contract_ref =
+        super::memory_delivery::generation(state, author)["contract_ref"].clone();
+    for id in reuse_ids.as_array().into_iter().flatten() {
+        let record = array(state, "memory_reuses")
+            .iter()
+            .find(|r| r["reuse_id"] == *id || r["id"] == *id)
+            .ok_or_else(|| err("MEMORY_REUSE_MISSING", "引用的复用记录不存在"))?;
+        if record["session_id"] != session_id
+            || record["task_id"] != task_id
+            || record["contract_ref"] != memory_contract_ref
+        {
+            return Err(err(
+                "MEMORY_REUSE_BINDING_MISMATCH",
+                "Reuse must belong to this author and current task contract.",
+            ));
+        }
+        if record["host_status"] != "eligible" {
+            return Err(err(
+                "MEMORY_REUSE_NOT_ELIGIBLE",
+                "复用记录被阻断或已失效，不能作为候选依据",
+            ));
+        }
+        if record["problem_version"] != state["problem_version"] {
+            return Err(err(
+                "MEMORY_REUSE_STALE_PROBLEM",
+                "复用记录属于其他题目版本，须在当前题目重新提交",
+            ));
+        }
+    }
+    let memory_ids = action
+        .get("memory_ids")
+        .cloned()
+        .unwrap_or_else(|| json!([]));
+    research_storage::project_memory::validate_candidate_memory_bindings(
+        state,
+        &json!({"author_session_id":session_id,"task_id":task_id,"memory_contract_ref":memory_contract_ref,"memory_ids":memory_ids,"memory_reuse_ids":reuse_ids}),
+    )?;
+    for memory_id in memory_ids.as_array().into_iter().flatten() {
+        let covered = reuse_ids.as_array().into_iter().flatten().any(|id| {
+            array(state, "memory_reuses")
+                .iter()
+                .any(|r| (r["reuse_id"] == *id || r["id"] == *id) && r["memory_id"] == *memory_id)
+        });
+        if !covered {
+            return Err(err(
+                "MEMORY_REUSE_REQUIRED",
+                "显式引用的记忆必须附对应的复用记录",
+            ));
+        }
+    }
     let claim = action["exact_statement"]
         .as_str()
         .or_else(|| action["claim"].as_str())
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| err("INVALID_CANDIDATE", "候选陈述不能为空"))?;
-    let snapshot_hash=digest(&json!({"claim":claim,"proof":proof_artifact["sha256"],"problem_version":state["problem_version"],"dependency_ids":dependencies,"source_artifact_ids":sources,"declared_premises":declared_premises,"mathematical_scope":mathematical_scope}).to_string());
+    let snapshot_hash=digest(&json!({"claim":claim,"proof":proof_artifact["sha256"],"problem_version":state["problem_version"],"dependency_ids":dependencies,"source_artifact_ids":sources,"declared_premises":declared_premises,"mathematical_scope":mathematical_scope,"memory_reuse_ids":reuse_ids,"memory_ids":memory_ids,"task_id":task_id,"memory_contract_ref":memory_contract_ref}).to_string());
     if let Some(old) = array(state, "candidates")
         .iter()
         .find(|c| {
@@ -192,6 +291,16 @@ fn submit_candidate(state: &mut Value, p: &Value, action: &Value, index: usize) 
         )?;
         return Ok(candidate);
     }
+    for reuse_id in reuse_ids.as_array().into_iter().flatten() {
+        if array(state, "memory_reuses").iter().any(|r| {
+            (r["reuse_id"] == *reuse_id || r["id"] == *reuse_id) && r["candidate_id"].is_string()
+        }) {
+            return Err(err(
+                "MEMORY_REUSE_ALREADY_BOUND",
+                "Create a new reuse record for a different candidate; an existing binding is immutable.",
+            ));
+        }
+    }
     let candidate_id = id();
     let previous = if let Some(repair) = action["repair_of"].as_str() {
         let old = entity(state, "candidates", repair)
@@ -220,8 +329,13 @@ fn submit_candidate(state: &mut Value, p: &Value, action: &Value, index: usize) 
     );
     let route_id =
         entity(state, "sessions", session_id).map_or(Value::Null, |s| s["route_id"].clone());
-    let candidate = json!({"id":candidate_id,"route_id":route_id,"lineage_id":lineage,"repair_of":previous.map(|old|old["id"].clone()),"run_id":run_id,"author_session_id":session_id,"problem_version":state["problem_version"],"control_epoch":epoch,"claim":claim,"exact_statement":claim,"math_node_ref":mathematical_scope["math_node_ref"],"goal_refs":mathematical_scope["goal_refs"],"problem_context":mathematical_scope["problem_context"],"declared_premises":declared_premises,"proof_artifact_id":proof_artifact["id"],"snapshot_hash":snapshot_hash,"status":"submitted","covers_goal":action["covers_goal"]==true,"continue_while_reviewing":action["continue_while_reviewing"]==true,"dependency_ids":dependencies,"source_artifact_ids":sources,"verification_engine":"rethlas-adapted/2.2.0","revision":1,"created_at":now()});
+    let candidate = json!({"task_id":task_id,"memory_contract_ref":memory_contract_ref,"id":candidate_id,"route_id":route_id,"lineage_id":lineage,"repair_of":previous.map(|old|old["id"].clone()),"run_id":run_id,"author_session_id":session_id,"problem_version":state["problem_version"],"control_epoch":epoch,"claim":claim,"exact_statement":claim,"math_node_ref":mathematical_scope["math_node_ref"],"goal_refs":mathematical_scope["goal_refs"],"problem_context":mathematical_scope["problem_context"],"declared_premises":declared_premises,"proof_artifact_id":proof_artifact["id"],"snapshot_hash":snapshot_hash,"status":"submitted","covers_goal":action["covers_goal"]==true,"continue_while_reviewing":action["continue_while_reviewing"]==true,"dependency_ids":dependencies,"source_artifact_ids":sources,"memory_reuse_ids":reuse_ids,"memory_ids":memory_ids,"verification_engine":"rethlas-adapted/2.2.0","revision":1,"created_at":now()});
     push(state, "candidates", candidate.clone());
+    for id in reuse_ids.as_array().into_iter().flatten() {
+        if let Some(id) = id.as_str() {
+            entity_mut(state, "memory_reuses", id)?["candidate_id"] = json!(candidate_id);
+        }
+    }
     proof_tree23::record_candidate(state, &candidate)?;
     queue_review(state, &candidate, "candidate_submission")?;
     Ok(candidate)
@@ -294,6 +408,7 @@ pub(super) fn apply_review(state: &mut Value, p: &Value, control: &Value) -> V2R
     let candidate = entity(state, "candidates", candidate_id)
         .cloned()
         .unwrap_or(Value::Null);
+    super::memory_reuse::apply_reuse_review(state, &candidate, review_id, verdict, &report)?;
     let author_id = candidate["author_session_id"].as_str().unwrap_or_default();
     if let Ok(author) = entity_mut(state, "sessions", author_id) {
         author["pending_followup"] = json!(true);

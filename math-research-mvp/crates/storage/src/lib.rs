@@ -7,6 +7,9 @@
     clippy::too_many_lines
 )]
 
+pub mod project_memory;
+#[cfg(test)]
+mod project_memory_tests;
 pub mod research_v2;
 
 mod board;

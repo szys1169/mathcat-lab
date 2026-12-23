@@ -1,3 +1,4 @@
+pub mod project_memory;
 pub mod research_v2;
 
 use std::collections::{BTreeMap, BTreeSet};

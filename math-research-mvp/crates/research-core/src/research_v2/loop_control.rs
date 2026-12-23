@@ -223,6 +223,7 @@ pub(super) fn postprocess_committed_failure(
         session["pending_followup"] = json!(false);
         revision(session);
         record_error(state, session_id, code, message)?;
+        super::memory_delivery::expire_pending_requests(state, session_id, "session_failed");
         return Ok(json!({"fault":true,"main":false,"auxiliary":true,"run_id":snapshot["run_id"]}));
     }
     if code == "PREMISE_MATERIAL_BLOCKED" {

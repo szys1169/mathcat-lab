@@ -1575,8 +1575,8 @@ fn background_result_at(
     job["completed_at"] = json!(at);
     job["artifact_id"] = artifact["id"].clone();
     changed(job, at);
+    super::memory_delivery::settle_session_after_output(state, session_id)?;
     let current = entity_mut(state, "sessions", session_id)?;
-    current["state"] = json!("closed");
     changed(current, at);
     Ok(json!({"job_id":job_id,"state":"completed"}))
 }
@@ -1914,6 +1914,16 @@ pub(super) fn prompt(prepared: &Value, role: &str) -> String {
         }
         _ => "你是独立审核猫，只审核冻结候选版本，不修改研究分工。",
     };
+    let memory_protocol = match role {
+        "main" | "partner" => {
+            "可通过 actions 提交 {type:register_experiment,submission:{program_ref:{id,sha256},input_refs:[],result_refs:[],verification_refs:[],parameters,seeds,environment,command,exit_code,started_at,ended_at}}。每个执行字段为 {value,provenance:model_reported|unknown,evidence_refs:[],unknown_reason}；未知时显式 value:null 并给非空原因，不能用零代替。产物只能引用本项目已导入材料或业务正文/原稿，不能引用宿主私有输入。新程序可用 record_finding 的 draft_refs 冻结原稿后取 ArtifactRef。文件存在不证明执行过，验证脚本不证明验证通过；不能自称 host_observed/user_supplied 或计算验证成功。宿主填入任务、会话和调用身份。"
+        }
+        "memory" => {
+            "也可用 actions:[{type:propose_memory_experience,entries:[{summary,source_refs:[],tags:[],attempt_outcome,goal_relation,prerequisite_refs:[]}]}] 提出同样的摘要；来源必须来自当前 background_job.source_snapshot。不可认证结论，也不能用任务外来源补替缺失正文。"
+        }
+        _ => "",
+    };
+    let instructions = format!("{instructions}\n{memory_protocol}");
     let prompt = format!(
         "\n\n{shared}\n{instructions}\n领研猫专属：problem_spec.normalization_state=pending 时，首轮先完整阅读原始输入，在控制文件的 actions 数组中追加 {{\"type\":\"frame_problem\",\"expected_revision\":当前problem_spec.revision,\"math_statement\":完整数学题面字符串,\"research_description\":非数学说明字符串,\"problem_source_artifact_ids\":[已实际阅读并用于定义本题的导入材料ID]}}；problem_source_artifact_ids 的元素是 JSON 字符串；题面完全来自原始消息时显式填写 []。当前题目输入清单在 .mathcat-context.json 的 problem_input_manifest，只选择定义题目/假设的材料，不把无关参考文献当题面。多份未分类附件时必须明确选择；单一未分类启动附件仅作为未验证输入上下文保守保留。来源清单不赋予任何引理可信保证；这是字段示意，实际必须填写合法 JSON 值，不要创建顶层 frame_problem 字段。把任意混合输入整理为完整数学对象、假设、量词、范围和目标，以及非数学描述。不得增添假设、遗漏边界或把数学限制放入说明。无法可靠分离时保留相关原文并说明歧义，不猜测。原始问题仍为数学目标，整理内容是未独立核对的展示。之后仅人类明确改题才能重定义目标。reframe_goal 意见要求你检查现目标/路线是否有效并通过 actions 中的 command_response 条目回应，不授权自行改原题。人工 collaborative 模式下，任何本轮组织动作及安排完成后的下一阶段都会冻结待批；提交整批 actions 与 phase_result，等待批准，不要伪称已执行。可在 actions 中添加 {{\"type\":\"set_focus\",\"focus\":下一数学目标字符串}} 说明你自己的下一数学目标。普通停止伙伴在当前任务边界生效，禁令仍立即生效。\n当前阶段与可靠控制上下文：\n{}",
         serde_json::to_string_pretty(lab).unwrap_or_default()
@@ -1935,3 +1945,25 @@ mod tests;
 #[cfg(test)]
 #[path = "lab_dispatch_tests.rs"]
 mod dispatch_tests;
+
+/// An explicit summary action uses the same frozen-source gate as the memory sidecar.
+pub(super) fn propose_memory_experience_at(
+    state: &mut Value,
+    session_id: &str,
+    action: &Value,
+    artifact: &Value,
+    at: &str,
+) -> V2Result<Value> {
+    super::action_policy::authorize_session_action(
+        state,
+        session_id,
+        &json!({"type":"propose_memory_experience"}),
+    )?;
+    background_result_at(
+        state,
+        session_id,
+        &json!({"entries":action["entries"]}),
+        artifact,
+        at,
+    )
+}

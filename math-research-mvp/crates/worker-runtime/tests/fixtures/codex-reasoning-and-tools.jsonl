@@ -1,0 +1,11 @@
+{"type":"thread.started","thread_id":"12345678-1234-1234-1234-123456789abc"}
+{"type":"turn.started"}
+{"type":"item.started","item":{"id":"item_0","type":"reasoning","text":""}}
+{"type":"item.updated","item":{"id":"item_0","type":"reasoning","text":"Check the base case."}}
+{"type":"item.completed","item":{"id":"item_0","type":"reasoning","text":"The base case follows by evaluation."}}
+{"type":"item.completed","item":{"id":"item_1","type":"reasoning","summary":"Check the induction step."}}
+{"type":"item.completed","item":{"id":"item_2","type":"web_search","id":"exec-fixture","query":"finite sum identity","action":{"type":"search","query":"finite sum identity"}}}
+{"type":"item.completed","item":{"id":"item_3","type":"command_execution","command":"rg lemma ./notes.md","aggregated_output":"private tool output","exit_code":0,"status":"completed"}}
+{"type":"item.completed","item":{"id":"item_4","type":"mcp_tool_call","server":"math","tool":"lookup","arguments":{"host_memory_input":"private memory input","receipt":"private receipt","path":"private path"},"status":"completed"}}
+{"type":"item.completed","item":{"id":"item_5","type":"agent_message","text":"The base case holds."}}
+{"type":"turn.completed","usage":{"input_tokens":100,"output_tokens":40}}

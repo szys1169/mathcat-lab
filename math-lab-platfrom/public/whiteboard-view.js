@@ -1,3 +1,4 @@
+import {ProjectMemoryPanel} from './project-memory.js';
 import {escapeHtml as h,latestRun,label,readable} from './research-v2-state.js';
 import {outlineHtml,outlineStatus} from './proof-outline.js';
 import {registeredBodyDraft} from './proof-material.js';
@@ -9,10 +10,11 @@ import {laboratoryHtml,planningHtml,questionsHtml,doubtsHtml,failuresHtml,timeli
 import {explicitProblemEdit} from './problem-edit-intent.js';
 import {attentionHtml,deliveryHtml,projectModelsPaused} from './whiteboard-delivery.js';
 import {selectionSummary} from './codex-status.js';
+import {renderMemoryAttribution} from './assistant-attribution.js';
 
 const storageKey=id=>'mathcat.2.4.board.'+id;
 const refKey=ref=>JSON.stringify(ref);
-const validTabs=new Set(['overview','records','doubts','failures','timeline']);
+const validTabs=new Set(['overview','records','doubts','failures','timeline','memory']);
 export class ResearchWhiteboard {
   constructor(element,{api,classic,refresh,renderText,storage=globalThis.localStorage,openModelSettings=null,getCodexStatus=()=>null}) {
     Object.assign(this,{element,api,classic,refresh,renderText,storage,openModelSettings,getCodexStatus});
@@ -46,8 +48,8 @@ export class ResearchWhiteboard {
     this.restoreSelection={ref:saved.selectionRef,quote:saved.quote||'',quoteArtifactId:saved.quoteArtifactId,referenceCleared:Boolean(saved.referenceCleared)};
     this.element.classList.add('wb23','wb24');
     this.element.innerHTML='<div data-wb-header></div><div data-wb-connection class="wb-connection"></div>'+
-      '<div data-wb-attention></div><div class="wb-workspace"><section class="wb-main"><div data-wb-laboratory></div><div class="wb-research-shortcuts"><div data-wb-proof-card></div><div data-wb-questions></div></div><div data-wb-planning></div><div data-wb-delivery></div><div data-wb-reframe-history></div><nav class="wb-tabs wb-content-tabs" aria-label="白板页面">'+action('tab','时间线','data-tab="timeline"')+action('tab','开放疑点','data-tab="doubts"')+action('tab','失败路线','data-tab="failures"')+action('tab','更多记录','data-tab="records"')+'</nav>'+
-      '<section data-wb-overview hidden></section><section data-wb-records hidden></section><section data-wb-doubts hidden></section><section data-wb-failures hidden></section><section data-wb-timeline hidden></section></section>'+
+      '<div data-wb-attention></div><div class="wb-workspace"><section class="wb-main"><div data-wb-laboratory></div><div class="wb-research-shortcuts"><div data-wb-proof-card></div><div data-wb-questions></div></div><div data-wb-planning></div><div data-wb-delivery></div><div data-wb-reframe-history></div><nav class="wb-tabs wb-content-tabs" aria-label="白板页面">'+action('tab','时间线','data-tab="timeline"')+action('tab','开放疑点','data-tab="doubts"')+action('tab','失败路线','data-tab="failures"')+action('tab','更多记录','data-tab="records"')+action('tab','项目记忆','data-tab="memory"')+'</nav>'+
+      '<section data-wb-memory hidden></section><section data-wb-overview hidden></section><section data-wb-records hidden></section><section data-wb-doubts hidden></section><section data-wb-failures hidden></section><section data-wb-timeline hidden></section></section>'+
       '<div data-wb-collaboration-home hidden></div><aside class="wb-collaboration"><nav class="wb-tabs" aria-label="人机协作">'+action('side','讨论','data-side="discussion"')+action('side','我的意见','data-side="feedback"')+'</nav>'+
       '<div data-wb-side-content class="wb-side-history"></div><section class="wb-composer"><div data-wb-reference class="wb-reference">未引用对象</div>'+
       '<label>输入方式<select data-wb-intent><option value="discussion">旁观讨论 · 不改变研究</option><option value="normal">给领研猫建议</option><option value="urgent">紧急建议 · 请求中断并续接</option><option value="annotation">批注所选版本 · 仅记录</option><option value="edit-math">修改数学问题</option><option value="edit-description">修改研究说明</option></select></label>'+
@@ -61,12 +63,15 @@ export class ResearchWhiteboard {
     this.element.querySelector('[data-wb-input]').value=saved.draft||'';
     this.element.querySelector('[data-wb-intent]').value=['discussion','normal','urgent','annotation','edit-math','edit-description'].includes(saved.intent)?saved.intent:'discussion';
     this.element.querySelector('[data-wb-search]').value=this.ui.query;this.element.querySelector('[data-wb-filter]').value=this.ui.filter;
+    this.memoryPanel=new ProjectMemoryPanel({api:this.api,project,storage:this.storage,onChange:()=>{
+      if(this.project?.id===project.id){const region=this.element.querySelector('[data-wb-memory]');if(region)replacePreservingView(region,this.memoryPanel.html());}
+    }});
     this.element.onclick=event=>this.click(event);
     if(!this.scrollSaver){this.scrollSaver=()=>{clearTimeout(this.saveScrollTimer);this.saveScrollTimer=setTimeout(()=>this.persist(),160);};this.element.addEventListener('scroll',this.scrollSaver,{capture:true,passive:true});}
     // Keep the user's highlighted source text when the quote button takes a pointer click.
     this.element.onpointerdown=event=>{if(event.target.closest('[data-wb-action="quote"]'))event.preventDefault();};
-    this.element.oninput=event=>{if(event.target.matches('[data-wb-search]')){this.ui.query=event.target.value;this.renderGraph();this.persist();}if(event.target.matches('[data-wb-input]'))this.persist();if(event.target.closest('[data-wb-modal-form]')&&event.target.name){this.modalDrafts[this.modalTitle]??={};this.modalDrafts[this.modalTitle][event.target.name]=event.target.value;this.persist();}};
-    this.element.onchange=event=>{if(event.target.matches('[data-wb-filter]')){this.ui.filter=event.target.value;this.renderGraph();}if(event.target.matches('[data-wb-intent]')){this.intentHelp();this.persist();}};
+    this.element.oninput=event=>{if(event.target.dataset.pmemEdit)this.memoryPanel?.edit({[event.target.dataset.pmemEdit]:event.target.value});if(event.target.matches('[data-wb-search]')){this.ui.query=event.target.value;this.renderGraph();this.persist();}if(event.target.matches('[data-wb-input]'))this.persist();if(event.target.closest('[data-wb-modal-form]')&&event.target.name){this.modalDrafts[this.modalTitle]??={};this.modalDrafts[this.modalTitle][event.target.name]=event.target.value;this.persist();}};
+    this.element.onchange=event=>{if(event.target.dataset.pmemEdit)this.memoryPanel?.edit({[event.target.dataset.pmemEdit]:event.target.value});if(event.target.matches('[data-wb-filter]')){this.ui.filter=event.target.value;this.renderGraph();}if(event.target.matches('[data-wb-intent]')){this.intentHelp();this.persist();}};
     this.element.querySelector('[data-wb-modal-form]').onsubmit=event=>{event.preventDefault();void this.submitModal();};
     const dialog=this.element.querySelector('[data-wb-dialog]');dialog.oncancel=e=>{if(this.modalBusy)e.preventDefault();};
     const proofDialog=this.element.querySelector('[data-wb-proof-dialog]');
@@ -149,6 +154,14 @@ export class ResearchWhiteboard {
     requestAnimationFrame(()=>{const graph=this.element.querySelector('[data-wb-graph]');graph.scrollTop=saved.graphScroll?.top||0;graph.scrollLeft=saved.graphScroll?.left||0;this.element.scrollTop=saved.boardScroll||0;this.element.querySelector('[data-wb-reader]').scrollTop=saved.readerScroll||0;this.restoringView=false;});
   }
   renderPanels(){
+    if(this.ui.tab==='memory'&&this.memoryPanel){
+      const catalog=this.project.memory_catalog_revision;
+      const changed=catalog!==undefined&&catalog!==this.memoryPanel.observedCatalog;
+      this.memoryPanel.observedCatalog=catalog;this.memoryPanel.project=this.project;
+      replacePreservingView(this.element.querySelector('[data-wb-memory]'),this.memoryPanel.html());
+      if(!this.memoryPanel.attempted)void this.memoryPanel.load();
+      else if(changed&&!this.memoryPanel.saving)void this.memoryPanel.refresh();
+    }
     this.element.querySelectorAll('[data-wb-action="tab"]').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.tab===this.ui.tab)));
     for(const tab of validTabs)this.element.querySelector('[data-wb-'+tab+']').hidden=this.ui.tab!==tab;
     if(this.element.querySelector('[data-wb-proof-dialog]')?.open)this.renderGraph();
@@ -479,6 +492,9 @@ export class ResearchWhiteboard {
     finally{this.busy=false;const send=this.element.querySelector('[data-wb-action="send"]');if(send)send.disabled=false;if(this.project.id===project.id){this.renderSide();this.renderPending();}}
   }
   async click(event){
+    const memoryButton=event.target.closest('[data-pmem-action]');
+    if(memoryButton&&this.memoryPanel){const root=this.element.querySelector('[data-wb-memory]');if(root?.contains(memoryButton)){event.preventDefault();await this.memoryPanel.handleClick(memoryButton,root);return;}}
+
     const expand=event.target.closest('[data-wb-expand]');if(expand){
       if(!this.ui.outlineInitialized){this.ui.outlineExpanded.add(this.model.rootId);this.ui.outlineInitialized=true;}
       const id=expand.dataset.wbExpand;if(this.ui.outlineExpanded.has(id))this.ui.outlineExpanded.delete(id);else this.ui.outlineExpanded.add(id);
@@ -517,7 +533,27 @@ export class ResearchWhiteboard {
     if(a==='edit-problem'||a==='edit-description'){this.openProblemEditor(a==='edit-problem'?'math_statement':'research_description');return;}
     if(a==='session-detail'){
       const session=rows(p.sessions).find(s=>s.id===button.dataset.id);if(!session)return;
-      this.openModal('猫猫研究详情','<div data-wb-session-live>'+sessionHtml(p,session,this.renderText)+'</div>','关闭',async()=>{});this.detailSession=session.id;return;
+      const calls=rows(p.usage).filter(call=>call.session_id===session.id).slice(-8).reverse();
+      const picker=calls.map(call=>action('invocation-evidence','调用 '+call.id,'data-id="'+h(call.id)+'"')).join('');
+      this.openModal('猫猫研究详情','<div data-wb-session-live>'+sessionHtml(p,session,this.renderText)+'</div>'
+        +(picker?'<section><h3>调用依据</h3><div class="wb-actions">'+picker+'</div><div data-wb-invocation-evidence></div></section>':''),'关闭',async()=>{});
+      this.detailSession=session.id;return;
+    }
+    if(a==='invocation-evidence'){
+      const output=this.element.querySelector('[data-wb-invocation-evidence]'),id=button.dataset.id;
+      if(!output||!rows(p.usage).some(call=>call.id===id&&call.session_id===this.detailSession))return;
+      output.dataset.invocation=id;
+      output.textContent='正在读取调用依据…';
+      const stillCurrent=()=>output.isConnected&&this.project?.id===p.id&&output.dataset.invocation===id;
+      try{
+        const result=await this.api.read(p,'/reasoning/'+encodeURIComponent(id)+'?include_memory_context=true');
+        if(stillCurrent())output.innerHTML=renderMemoryAttribution(p.id,result.memory_context,{stale:result.stale});
+      }catch(error){
+        if(stillCurrent())output.innerHTML=error.code==='REASONING_UNAVAILABLE'&&error.details
+          ? '<p>'+h(error.message)+'</p>'+renderMemoryAttribution(p.id,error.details.memory_context,{stale:error.details.stale})
+          : '<p>'+h(error.message)+'</p>';
+      }
+      return;
     }
     if(a==='candidate-jump'){await this.openLinkedReference({kind:'candidate',id:button.dataset.id,revision:1});return;}
     if(a==='target-advice'||a==='reframe'){

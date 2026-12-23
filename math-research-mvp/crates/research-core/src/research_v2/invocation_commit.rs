@@ -190,8 +190,32 @@ pub(super) fn apply_saved_output(state: &mut Value, envelope: &Value) -> V2Resul
     {
         u["state"] = json!("succeeded");
         u["ended_at"] = json!(now());
-        for field in ["input_tokens", "output_tokens", "cached_input_tokens"] {
-            u[field] = p["backend_receipt"][field].clone();
+        for field in [
+            "input_tokens",
+            "output_tokens",
+            "cached_input_tokens",
+            "reasoning_artifact_id",
+            "reasoning_sha256",
+            "reasoning_segments",
+            "tool_trace_entries",
+            "reasoning_truncated",
+        ] {
+            if let Some(value) = p["backend_receipt"].get(field) {
+                u[field] = value.clone();
+            } else if field.ends_with("_tokens") {
+                u[field] = Value::Null;
+            }
+        }
+    }
+    if p["actions_only"] != true {
+        if stale {
+            super::memory_delivery::confirm_historical_memory_delivery(
+                state,
+                key,
+                &p["backend_receipt"],
+            );
+        } else {
+            super::memory_delivery::confirm_memory_delivery(state, key)?;
         }
     }
     if !stale && p["actions_only"] != true {
@@ -290,6 +314,22 @@ pub(super) fn apply_saved_output(state: &mut Value, envelope: &Value) -> V2Resul
         }
     }
     let cancel_targets:Vec<Value>=cancel.iter().filter_map(|v|v.as_str()).filter_map(|sid|entity(state,"sessions",sid)).map(|s|json!({"session_id":s["id"],"invocation_id":s["current_invocation_id"],"control_epoch":s["control_epoch"]})).collect();
+    let receipt = &p["backend_receipt"];
+    if p["actions_only"] != true
+        && !entity(state, "usage", key).is_some_and(|usage| usage["dispatch_started"] == false)
+        && let Some(artifact_id) = receipt["reasoning_artifact_id"].as_str()
+    {
+        let artifact = entity(state, "artifacts", artifact_id)
+            .filter(|artifact| artifact["sha256"] == receipt["reasoning_sha256"])
+            .ok_or_else(|| err("ARTIFACT_NOT_FOUND", "推理产物引用无法验证。"))?;
+        let trace = json!({
+            "invocation_id":key, "run_id":run, "session_id":sid, "role":p["prepared"]["session"]["role"],
+            "artifact_id":artifact_id, "sha256":artifact["sha256"],"segments":receipt["reasoning_segments"],
+            "tool_entries":receipt["tool_trace_entries"],"truncated":receipt["reasoning_truncated"],
+            "created_at":output["created_at"], "stale":stale
+        });
+        push(state, "reasoning_traces", trace);
+    }
     let result = json!({"invocation_id":key,"stale":stale,"cancel_session_ids":cancel,"cancel_targets":cancel_targets,"finish":finish,"error":error.as_ref().map(|e|json!({"code":e.code,"message":e.message}))});
     let record = entity_mut(state, "invocation_records", key)?;
     record["status"] = json!(if stale { "stale" } else { "committed" });
@@ -367,16 +407,7 @@ fn record_output(state: &mut Value, p: &Value, key: &str) -> V2Result<()> {
     s["last_output_artifact_id"] = output["id"].clone();
     s["turns_completed"] = json!(s["turns_completed"].as_u64().unwrap_or(0) + 1);
     loop_control::mark_memories_supplied(s, prepared);
-    s["state"] = json!(if s["role"] == "main"
-        || s["role"] == "partner" && s["pending_followup"] == true
-    {
-        "idle"
-    } else if s["role"] == "partner" {
-        "waiting"
-    } else {
-        "closed"
-    });
-    revision(s);
+    super::memory_delivery::settle_session_after_output(state, sid)?;
     let role = prepared["session"]["role"].as_str().unwrap_or_default();
     for task in state["tasks"].as_array_mut().into_iter().flatten() {
         if task["owner_session_id"] == sid && task["state"] == "running" {

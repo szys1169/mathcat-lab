@@ -25,6 +25,7 @@ ulid.workspace = true
 workspace = true
 
 [dev-dependencies]
+sqlx.workspace = true
 async-trait.workspace = true
 research-worker-runtime = { path = "../worker-runtime" }
 tempfile = "3"

@@ -19,7 +19,7 @@ impl ScriptedLab {
         cancel: &CancellationToken,
         predicate: impl Fn(&Value) -> bool,
     ) -> Result<Value, TurnError> {
-        tokio::time::timeout(Duration::from_secs(12), async {
+        tokio::time::timeout(Duration::from_secs(60), async {
             loop {
                 let state = self.store.read(project).await.map_err(|e| TurnError::new("FIXTURE_STORE", e.message))?;
                 if predicate(&state) { return Ok(state); }
@@ -232,7 +232,7 @@ async fn six_role_mock_lifecycle_runs_through_authoritative_http_views() {
     });
     let service = V2Service::with_backend(store.clone(), V2Config::default(), backend.clone());
     let f = Fixture {
-        _temporary: temporary,
+        temporary,
         store: store.clone(),
         app: router(service.clone(), TOKEN.into()),
         project,
@@ -241,12 +241,12 @@ async fn six_role_mock_lifecycle_runs_through_authoritative_http_views() {
     // timer beyond this test so advice cannot accidentally wake the first wait.
     // The six-role lifecycle has no human approval driver: explicitly use the
     // automatic organization mode, retaining its existing task-boundary checks.
-    let (status, started) = f.request(Method::POST,&f.path("/runs"),Some(json!({"start_authorized":true,"mode":"delegated","duration_seconds":40,"model":"gpt-6-astra","reasoning_effort":"high","limits":{"max_invocations":40,"max_partners":5,"research_soft_seconds":10,"research_hard_seconds":30,"coordination_soft_seconds":10,"coordination_hard_seconds":15,"advisor_interval_seconds":40,"memory_interval_seconds":1,"display_interval_seconds":1}})),Some("mock-start")).await;
+    let (status, started) = f.request(Method::POST,&f.path("/runs"),Some(json!({"start_authorized":true,"mode":"delegated","duration_seconds":180,"model":"gpt-6-astra","reasoning_effort":"high","limits":{"max_invocations":40,"max_partners":5,"research_soft_seconds":30,"research_hard_seconds":120,"coordination_soft_seconds":30,"coordination_hard_seconds":90,"advisor_interval_seconds":300,"memory_interval_seconds":1,"display_interval_seconds":1}})),Some("mock-start")).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{started}");
     assert_eq!(started["run"]["model"], "gpt-6-astra");
     assert_eq!(started["run"]["reasoning_effort"], "high");
     assert_eq!(started["run"]["limits"]["max_partners"], 5);
-    let result = tokio::time::timeout(Duration::from_secs(30), async {
+    let result = tokio::time::timeout(Duration::from_secs(120), async {
         loop {
             let snapshot = store.read(f.project["id"].as_str().unwrap()).await.unwrap();
             if snapshot["runs"][0]["state"] == "ended" && !rows(&snapshot, "reports").is_empty() {

@@ -6,6 +6,16 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const CONTRACT: &str = "mathcat-research/v2";
 pub const DEFAULT_DURATION_SECONDS: u64 = 7200;
 
+/// Kernel event types shared by storage, orchestration, the executor and transport.
+pub const EVENT_REASONING_DELTA: &str = "reasoning.delta";
+pub const EVENT_REASONING_COMPLETED: &str = "reasoning.completed";
+pub const EVENT_TOOL_STARTED: &str = "tool.started";
+pub const EVENT_TOOL_COMPLETED: &str = "tool.completed";
+/// Legacy public activity stream; also the explicit default for an untyped legacy event.
+pub const EVENT_ACTIVITY_DELTA: &str = "activity.delta";
+/// Provenance label for provider-supplied public reasoning summaries.
+pub const SOURCE_PROVIDER_PUBLIC_SUMMARY: &str = "provider_public_summary";
+
 #[must_use]
 pub fn new_id() -> String {
     ulid::Ulid::new().to_string()

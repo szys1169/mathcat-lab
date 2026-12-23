@@ -183,3 +183,30 @@ async fn harness_context_snapshot_and_delivery_receipt() {
         "delta"
     );
 }
+
+#[test]
+fn harness_context_memory_prompt_requires_refresh_and_retry() {
+    let memory = json!({"catalog_revision": 2, "responses": [], "pins": [], "reuses": []});
+    for role in ["main", "partner", "advisor", "memory", "display"] {
+        let (state, mut p) = fixture(role);
+        p["project_memory"] = memory.clone();
+        let result = compile_context(&state, &p, role, Path::new("control.json")).unwrap();
+        let prompt = result["prompt"].as_str().unwrap();
+        assert!(
+            prompt.contains("刷新目录"),
+            "role {role} must be told to refresh the directory after a failed memory request"
+        );
+        assert!(
+            prompt.contains("新 revision"),
+            "role {role} must be told to request the new revision"
+        );
+        assert!(
+            prompt.contains("不要重复提交同一旧引用"),
+            "role {role} must be told not to resubmit the stale reference"
+        );
+    }
+    let (state, mut p) = fixture("reviewer");
+    p["project_memory"] = memory;
+    let result = compile_context(&state, &p, "reviewer", Path::new("control.json")).unwrap();
+    assert!(!result["prompt"].as_str().unwrap().contains("项目记忆"));
+}

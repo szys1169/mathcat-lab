@@ -5,6 +5,7 @@ use serde_json::json;
 #[test]
 fn harness_action_role_matrix() {
     let common = [
+        "register_experiment",
         "submit_candidate",
         "record_finding",
         "record_relation",
@@ -34,7 +35,12 @@ fn harness_action_role_matrix() {
         "phase_result",
     ];
     let partner = ["continue_partner", "close_partner", "partner_continuation"];
-    let special = ["verification_report", "background_result"];
+    let special = [
+        "request_memory",
+        "verification_report",
+        "background_result",
+        "propose_memory_experience",
+    ];
     for role in [
         "main", "partner", "reviewer", "advisor", "memory", "display",
     ] {
@@ -44,10 +50,12 @@ fn harness_action_role_matrix() {
             _ => role,
         };
         for name in common.into_iter().chain(main).chain(partner).chain(special) {
-            let allowed = (matches!(role, "main" | "partner") && common.contains(&name))
+            let allowed = (name == "request_memory" && role != "reviewer")
+                || (matches!(role, "main" | "partner") && common.contains(&name))
                 || (role == "main" && main.contains(&name))
                 || (role == "partner" && partner.contains(&name))
                 || (role == "reviewer" && name == "verification_report")
+                || (role == "memory" && name == "propose_memory_experience")
                 || (matches!(role, "advisor" | "memory" | "display")
                     && name == "background_result");
             assert_eq!(

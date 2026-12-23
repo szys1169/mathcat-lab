@@ -603,7 +603,7 @@ pub(super) fn submission_premises(
     )
 }
 
-pub(super) fn augment_packet(state: &Value, session: &Value, packet: &mut Value) {
+pub(super) fn augment_packet(state: &Value, session: &Value, packet: &mut Value) -> V2Result<()> {
     let candidate = &session["candidate_snapshot"];
     super::proof_tree23::augment_verification_packet(state, candidate, packet);
     packet["declared_premises"] = candidate
@@ -624,6 +624,18 @@ pub(super) fn augment_packet(state: &Value, session: &Value, packet: &mut Value)
         }
     }
     packet["unresolved_materials"] = json!(missing);
+    let reuse_ids: Vec<String> = array(&session["candidate_snapshot"], "memory_reuse_ids")
+        .iter()
+        .filter_map(|id| id.as_str().map(str::to_owned))
+        .collect();
+    if !reuse_ids.is_empty() {
+        let built = super::memory_reuse::build_reuse_review_packet(state, &reuse_ids)?;
+        packet["memory_reuses"] = built["reuses"].clone();
+        packet["reuse_review_instruction"] = json!(
+            "Check every reuse record against its frozen original, condition mapping and current basis. Supply receipts do not establish applicability; unresolved key obligations cannot pass."
+        );
+    }
+    Ok(())
 }
 
 fn pending_family(state: &Value, reference: &str) -> V2Result<Option<String>> {

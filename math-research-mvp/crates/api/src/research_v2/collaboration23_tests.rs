@@ -266,7 +266,7 @@ async fn scripted_http_collaboration_reaches_actual_disposition_and_task_receipt
     });
     let service = V2Service::with_backend(store.clone(), V2Config::default(), backend.clone());
     let f = Fixture {
-        _temporary: temporary,
+        temporary,
         store: store.clone(),
         app: router(service, TOKEN.into()),
         project,

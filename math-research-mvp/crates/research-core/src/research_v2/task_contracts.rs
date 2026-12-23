@@ -39,6 +39,7 @@ fn refs(state: &Value, input: &Value) -> V2Result<Value> {
             ("checkpoint", "proof_checkpoints"),
             ("assignment", "pending_assignments"),
             ("memory", "memories"),
+            ("reuse", "memory_reuses"),
         ]
         .into_iter()
         .find_map(|(kind, collection)| {
@@ -92,10 +93,19 @@ pub(super) fn ensure_contract(state: &mut Value, kind: &str, key: &str) -> V2Res
         owner["focus"].as_str().or_else(|| s["focus"].as_str())
     }
     .unwrap_or("研究完整原题");
+    let reviewer_input = if role == "reviewer" {
+        let mut items = array(&s["candidate_snapshot"], "dependency_ids").to_vec();
+        for id in array(&s["candidate_snapshot"], "memory_reuse_ids") {
+            items.push(json!({"kind": "reuse", "id": id}));
+        }
+        json!(items)
+    } else {
+        Value::Null
+    };
     let input = if kind == "background_job" {
         &owner["source_refs"]
     } else if role == "reviewer" {
-        &s["candidate_snapshot"]["dependency_ids"]
+        &reviewer_input
     } else if !owner["input_refs"].is_null() {
         &owner["input_refs"]
     } else {

@@ -241,3 +241,13 @@
 .research-start-dialog [data-start-error]:empty{display:none}
 .research-start-dialog .wb-error{color:#a33131}
 @media(max-width:600px){.research-start-dialog{padding:18px;width:calc(100vw - 24px);max-height:calc(100dvh - 24px)}.research-start-dialog fieldset{padding:10px}.research-start-dialog .research-start-limits{gap:4px}.research-start-dialog .wb-actions button{flex:1}}
+
+.project-memory-panel .pmem-filters{display:flex;flex-wrap:wrap;gap:12px;align-items:end;margin:16px 0}
+.project-memory-panel label{display:grid;gap:6px;max-width:100%}
+.project-memory-panel textarea{min-width:210px;max-width:100%}
+.project-memory-panel .pmem-catalog{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(260px,100%),1fr));gap:10px}
+.project-memory-panel .pmem-detail{border-top:1px solid #d3dccb;margin-top:18px;padding-top:18px;overflow-wrap:anywhere}
+.project-memory-panel .pmem-body{white-space:pre-wrap;overflow-wrap:anywhere;max-height:65vh;overflow:auto;padding:16px;background:#f5f7f1;border-radius:10px}
+.project-memory-panel [role=alert]{color:#8b321d}
+.project-memory-panel dt{font-weight:600;margin-top:8px}
+.project-memory-panel dd{margin-left:0}

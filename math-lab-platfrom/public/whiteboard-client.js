@@ -14,6 +14,22 @@ export class WhiteboardClient {
   save(){try{this.storage?.setItem('mathcat.2.3.whiteboard.pending',JSON.stringify([...this.pending]));}catch{}}
   path(project,suffix){return this.classic.path(project,suffix);}
   async read(project,path){return this.classic.request(this.path(project,path));}
+  memoryList(project,filter={}) {
+    const query=new URLSearchParams({limit:String(filter.limit??20)});
+    if(filter.kinds?.length)query.set('kinds',filter.kinds.join(','));
+    if(filter.states?.length)query.set('states',filter.states.join(','));
+    if(filter.tags?.length)query.set('tags',JSON.stringify(filter.tags));
+    if(filter.cursor)query.set('cursor',filter.cursor);
+    return this.read(project,'/memory?'+query);
+  }
+  memoryHistory(project,memoryId){return this.read(project,'/memory/'+encodeURIComponent(memoryId)+'/versions');}
+  memoryUses(project,memoryId){return this.read(project,'/memory/'+encodeURIComponent(memoryId)+'/uses');}
+  memoryRead(project,reference,{offset=0,length=12000}={}){
+    const query=new URLSearchParams({revision:String(reference.revision),offset:String(offset),length:String(length)});
+    return this.read(project,'/memory/'+encodeURIComponent(reference.memory_id)+'/read?'+query);
+  }
+  memoryPrepare(project,reference,catalogRevision){return this.write(project,'/memory/'+encodeURIComponent(reference.memory_id)+'/prepare',{revision:reference.revision,expected_catalog_revision:catalogRevision});}
+  memoryChange(project,change){return this.write(project,'/memory/'+encodeURIComponent(change.reference.memory_id)+'/changes',change);}
   async supplement(project) {
     const result={...project,board_errors:{},board_available:{},board_sources:{}};
     const endpoints=[...Object.entries(arrays).filter(([,field])=>{

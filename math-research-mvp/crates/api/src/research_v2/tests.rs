@@ -10,6 +10,8 @@ const TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef";
 
 #[path = "lab22_mock.rs"]
 mod lab22_mock;
+#[path = "reasoning_tests.rs"]
+mod reasoning_tests;
 #[path = "whiteboard24_tests.rs"]
 mod whiteboard24_tests;
 
@@ -547,7 +549,7 @@ async fn independent_interaction_requires_authorization_and_has_cancel_status() 
 }
 
 struct Fixture {
-    _temporary: tempfile::TempDir,
+    temporary: tempfile::TempDir,
     store: V2Store,
     app: Router,
     project: Value,
@@ -577,7 +579,7 @@ impl Fixture {
             },
         );
         Self {
-            _temporary: temporary,
+            temporary,
             store,
             app: router(service, TOKEN.to_owned()),
             project,
@@ -1121,3 +1123,6 @@ async fn events_replay_is_finite_when_requested_and_cursor_conflicts_fail() {
 
 #[path = "collaboration23_tests.rs"]
 mod collaboration23_tests;
+
+#[path = "project_memory_tests.rs"]
+mod project_memory_tests;

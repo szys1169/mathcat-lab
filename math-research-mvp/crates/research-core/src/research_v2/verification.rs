@@ -24,6 +24,13 @@ struct RepairCheck {
 }
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
+struct ReuseCheck {
+    id: String,
+    resolved: bool,
+    explanation: String,
+}
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 struct Report {
     summary: String,
     critical_errors: Vec<Finding>,
@@ -36,6 +43,10 @@ struct Report {
     checked_premise_ids: Vec<String>,
     undeclared_premises: Vec<Finding>,
     applicability_gaps: Vec<Finding>,
+    #[serde(default)]
+    checked_reuse_ids: Vec<String>,
+    #[serde(default)]
+    reuse_checks: Vec<ReuseCheck>,
 }
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -49,7 +60,7 @@ struct Envelope {
 }
 
 pub(super) fn schema_example(hash: &Value) -> Value {
-    json!({"verification":{"snapshot_hash":hash,"verdict":"correct|wrong|inconclusive","repair_hints":"","claim_coverage":false,"goal_coverage":false,"verification_report":{"summary":"","critical_errors":[],"gaps":[],"checked_items":["location and actual checked inference"],"unresolved_materials":[],"checked_dependency_ids":[],"repair_checks":[{"id":"prior issue id when supplied; otherwise omit this entry","resolved":false,"explanation":""}],"premise_audit_status":"complete|incomplete","checked_premise_ids":[],"undeclared_premises":[],"applicability_gaps":[]}}})
+    json!({"verification":{"snapshot_hash":hash,"verdict":"correct|wrong|inconclusive","repair_hints":"","claim_coverage":false,"goal_coverage":false,"verification_report":{"summary":"","critical_errors":[],"gaps":[],"checked_items":["location and actual checked inference"],"unresolved_materials":[],"checked_dependency_ids":[],"repair_checks":[{"id":"prior issue id when supplied; otherwise omit this entry","resolved":false,"explanation":""}],"premise_audit_status":"complete|incomplete","checked_premise_ids":[],"undeclared_premises":[],"applicability_gaps":[],"checked_reuse_ids":[],"reuse_checks":[]}}})
 }
 
 pub(super) fn normalize(control: &Value, packet: &Value) -> Value {
@@ -232,8 +243,27 @@ fn validate(control: &Value, packet: &Value) -> Result<Value, String> {
             .iter()
             .any(|c| issue["id"] == c.id && c.resolved && !c.explanation.trim().is_empty())
     });
+    let reuse_entries = array(packet, "memory_reuses");
+    let reuses_checked = reuse_entries.iter().all(|entry| {
+        entry["reuse_id"]
+            .as_str()
+            .is_some_and(|id| r.checked_reuse_ids.iter().any(|checked| checked == id))
+    });
+    let reuse_obligations_resolved = reuse_entries
+        .iter()
+        .flat_map(|entry| array(entry, "obligations"))
+        .filter(|obligation| obligation["key"] == true)
+        .all(|obligation| {
+            obligation["id"].as_str().is_some_and(|id| {
+                r.reuse_checks.iter().any(|check| {
+                    check.id == id && check.resolved && !check.explanation.trim().is_empty()
+                })
+            })
+        });
     if e.verdict == "correct"
         && (findings > 0
+            || !reuses_checked
+            || !reuse_obligations_resolved
             || !e.repair_hints.is_empty()
             || !e.claim_coverage
             || r.checked_items.is_empty()
@@ -275,7 +305,7 @@ fn validate(control: &Value, packet: &Value) -> Result<Value, String> {
         issues.push(json!({"location":"review","issue":r.summary}));
     }
     Ok(
-        json!({"review":{"verdict":verdict,"issues":issues,"goal_coverage":e.goal_coverage,"engine":"rethlas-adapted/2.2.0","report_validated":true,"premise_audit_status":r.premise_audit_status,"checked_premise_ids":r.checked_premise_ids,"undeclared_premises":r.undeclared_premises,"applicability_gaps":r.applicability_gaps},"raw_verification":serde_json::to_value(&e).map_err(|e|e.to_string())?}),
+        json!({"review":{"verdict":verdict,"issues":issues,"goal_coverage":e.goal_coverage,"engine":"rethlas-adapted/2.2.0","report_validated":true,"premise_audit_status":r.premise_audit_status,"checked_premise_ids":r.checked_premise_ids,"undeclared_premises":r.undeclared_premises,"applicability_gaps":r.applicability_gaps,"checked_reuse_ids":r.checked_reuse_ids,"reuse_checks":r.reuse_checks},"raw_verification":serde_json::to_value(&e).map_err(|e|e.to_string())?}),
     )
 }
 

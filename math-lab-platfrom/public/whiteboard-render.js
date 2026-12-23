@@ -1,4 +1,4 @@
-import {escapeHtml as h,label,readable,latestRun} from './research-v2-state.js';
+import {escapeHtml as h,label,readable,latestRun,isReasoningDelta,publicEventText} from './research-v2-state.js';
 import {rows,short,timeLabel,currentStatus,activityCards,phaseLabel,feedbackTrace,transportLabel,dispositionLabel,canAnswerQuestion} from './whiteboard-model.js';
 import {problemHtml} from './whiteboard-lab.js';
 import {deliveryStateLabel} from './whiteboard-delivery.js';
@@ -62,7 +62,11 @@ export function recordsHtml(p,renderText,limit=30){
     list('memory_entries','记忆与尝试',m=>'<article class="wb-entry"><strong>'+renderText(m.title||m.kind||'研究记忆')+'</strong><small>'+h(timeLabel(m.created_at))+'</small><div>'+renderText(readable(m.text||m.body||m.content||m.summary))+'</div><p class="wb-muted">摘要不替代精确原文；是否可复用须核对适用条件和当前来源状态。</p>'+dataDetails('精确来源、条件与原稿',m)+action('summary-feedback','指出记录问题','data-kind="memory" data-id="'+h(m.id)+'"')+'</article>')+
     list('display_summaries','展示摘要历史',d=>summaryHtml(d,p,renderText)+action('summary-feedback','指出摘要问题','data-kind="display" data-id="'+h(d.id)+'"'))+
     list('background_jobs','后台工作',j=>'<article class="wb-entry"><strong>'+h(j.kind)+' · '+h(label(j.status))+'</strong><p>'+h(readable(j.error||j.summary))+'</p>'+dataDetails('后台真实回执',j)+'</article>')+
-    '<section class="wb-card"><h3>公开活动</h3>'+rows(p.events).slice(-limit).reverse().map(e=>'<details class="wb-entry"><summary>'+h(timeLabel(e.created_at||e.at||e.occurred_at))+' · '+h(e.type)+'</summary><pre>'+h(JSON.stringify(e.payload||e.data,null,2))+'</pre></details>').join('')+action('more-records','显示更早记录')+'</section>';
+    '<section class="wb-card"><h3>公开活动</h3>'+rows(p.events).filter(event=>!isReasoningDelta(event)).slice(-limit).reverse().map(event=>{
+      const trace=event.type==='reasoning.completed'||event.type?.startsWith('tool.');
+      const text=trace?publicEventText(event):JSON.stringify(event.payload||event.data,null,2);
+      return '<details class="wb-entry"><summary>'+h(timeLabel(event.created_at||event.at||event.occurred_at))+' · '+h(event.type)+'</summary><pre>'+h(text)+'</pre></details>';
+    }).join('')+action('more-records','显示更早记录')+'</section>';
 }
 export function feedbackHtml(p,renderText){
   const traces=rows(p.feedback_traces).map(t=>feedbackTrace(p,t));

@@ -31,7 +31,9 @@ pub(super) fn authorize_action(
         return Err(err("INVALID_ROLE", "角色与任务类型不匹配"));
     }
     let allowed = match kind {
-        "submit_candidate"
+        "register_experiment"
+        | "submit_memory_reuse"
+        | "submit_candidate"
         | "record_finding"
         | "record_relation"
         | "record_open_question"
@@ -58,6 +60,8 @@ pub(super) fn authorize_action(
         | "phase_result" => role == "main",
         "continue_partner" | "close_partner" | "partner_continuation" => role == "partner",
         "verification_report" => role == "reviewer",
+        "request_memory" => matches!(role, "main" | "partner" | "advisor" | "memory" | "display"),
+        "propose_memory_experience" => role == "memory",
         "background_result" => matches!(role, "advisor" | "memory" | "display"),
         _ => {
             return Err(err(

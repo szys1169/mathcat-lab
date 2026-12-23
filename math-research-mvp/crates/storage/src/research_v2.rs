@@ -1,11 +1,15 @@
 //! Independent v2 aggregate store, immutable evidence and transactional event journal.
 //! No v1 table or migration is opened by this module.
 #![allow(clippy::too_many_lines)]
-use research_domain::research_v2::{CONTRACT, RunState, VERSION, deadline_reached, new_id, now};
+use research_domain::research_v2::{
+    CONTRACT, EVENT_ACTIVITY_DELTA, EVENT_REASONING_COMPLETED, EVENT_REASONING_DELTA,
+    EVENT_TOOL_COMPLETED, EVENT_TOOL_STARTED, RunState, SOURCE_PROVIDER_PUBLIC_SUMMARY, VERSION,
+    deadline_reached, new_id, now,
+};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::{
-    Row, SqlitePool,
+    QueryBuilder, Row, Sqlite, SqlitePool,
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions},
 };
 use std::{
@@ -52,6 +56,13 @@ pub struct V2Store {
     changes: tokio::sync::watch::Sender<u64>,
 }
 
+#[derive(Debug)]
+pub struct EventPage {
+    pub events: Vec<Value>,
+    pub next_after: Option<u64>,
+    pub scanned_truncated: bool,
+}
+
 fn digest(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
@@ -60,6 +71,40 @@ fn text<'a>(value: &'a Value, field: &str) -> &'a str {
 }
 fn array(value: &Value, field: &str) -> Vec<Value> {
     value[field].as_array().cloned().unwrap_or_default()
+}
+
+fn project_snapshot(document: &str, cursor: i64) -> V2Result<Value> {
+    let mut project: Value = serde_json::from_str(document)?;
+    project
+        .as_object_mut()
+        .ok_or_else(|| V2Error::new("INVALID_STATE", "Project must be an object."))?
+        .insert("event_cursor".into(), json!(cursor));
+    Ok(project)
+}
+
+fn next_event_cursor(cursor: i64) -> V2Result<i64> {
+    cursor
+        .checked_add(1)
+        .ok_or_else(|| V2Error::new("RESOURCE", "Project event cursor exhausted."))
+}
+
+async fn insert_event(
+    connection: &mut sqlx::SqliteConnection,
+    project_id: &str,
+    cursor: i64,
+    revision: i64,
+    event_type: &str,
+    payload: Value,
+) -> V2Result<Value> {
+    let event = json!({"contract":CONTRACT,"schema_version":1,"event_id":new_id(),"project_id":project_id,
+        "seq":cursor,"research_revision":revision,"type":event_type,"occurred_at":now(),"payload":payload});
+    sqlx::query("INSERT INTO v2_events VALUES(?,?,?)")
+        .bind(project_id)
+        .bind(cursor)
+        .bind(event.to_string())
+        .execute(connection)
+        .await?;
+    Ok(event)
 }
 
 /// Additive defaults only: reads never migrate, and existing records are retained.
@@ -75,9 +120,11 @@ fn initialize_harness(document: &mut Value) -> V2Result<()> {
         "invocation_records",
         "action_receipts",
         "dispatch_batches",
+        "reasoning_traces",
     ] {
         fields.entry(field).or_insert_with(|| json!([]));
     }
+    crate::project_memory::initialize(document)?;
     Ok(())
 }
 
@@ -162,12 +209,12 @@ impl V2Store {
                 ));
             }
             let id: String = row.get("project_id");
-            let document: String =
-                sqlx::query_scalar("SELECT document FROM v2_projects WHERE id=?")
+            let (document, cursor): (String, i64) =
+                sqlx::query_as("SELECT document,cursor FROM v2_projects WHERE id=?")
                     .bind(id)
                     .fetch_one(&mut *tx)
                     .await?;
-            return Ok(serde_json::from_str(&document)?);
+            return project_snapshot(&document, cursor);
         }
         let id = new_id();
         let directory = self.root.join("projects").join(&id);
@@ -251,24 +298,22 @@ impl V2Store {
     }
 
     pub async fn read(&self, project_id: &str) -> V2Result<Value> {
-        let document: Option<String> =
-            sqlx::query_scalar("SELECT document FROM v2_projects WHERE id=?")
+        let (document, cursor): (String, i64) =
+            sqlx::query_as("SELECT document,cursor FROM v2_projects WHERE id=?")
                 .bind(project_id)
                 .fetch_optional(&self.pool)
-                .await?;
-        serde_json::from_str(
-            &document.ok_or_else(|| V2Error::new("NOT_FOUND", "Research project not found."))?,
-        )
-        .map_err(Into::into)
+                .await?
+                .ok_or_else(|| V2Error::new("NOT_FOUND", "Research project not found."))?;
+        project_snapshot(&document, cursor)
     }
 
     pub async fn list_projects(&self) -> V2Result<Vec<Value>> {
-        let rows: Vec<String> =
-            sqlx::query_scalar("SELECT document FROM v2_projects ORDER BY id DESC")
+        let rows: Vec<(String, i64)> =
+            sqlx::query_as("SELECT document,cursor FROM v2_projects ORDER BY id DESC")
                 .fetch_all(&self.pool)
                 .await?;
         rows.iter()
-            .map(|v| serde_json::from_str(v).map_err(Into::into))
+            .map(|(document, cursor)| project_snapshot(document, *cursor))
             .collect()
     }
 
@@ -282,14 +327,14 @@ impl V2Store {
     where
         F: FnOnce(&mut Value) -> V2Result<Value>,
     {
-        let mut tx = self.pool.begin().await?;
-        let raw: Option<String> = sqlx::query_scalar("SELECT document FROM v2_projects WHERE id=?")
-            .bind(project_id)
-            .fetch_optional(&mut *tx)
-            .await?;
-        let mut project: Value = serde_json::from_str(
-            &raw.ok_or_else(|| V2Error::new("NOT_FOUND", "Research project not found."))?,
-        )?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let (raw, previous_cursor): (String, i64) =
+            sqlx::query_as("SELECT document,cursor FROM v2_projects WHERE id=?")
+                .bind(project_id)
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or_else(|| V2Error::new("NOT_FOUND", "Research project not found."))?;
+        let mut project = project_snapshot(&raw, previous_cursor)?;
         if expected_revision.is_some_and(|v| project["revision"].as_u64() != Some(v)) {
             return Err(V2Error::new(
                 "REVISION_CONFLICT",
@@ -298,39 +343,96 @@ impl V2Store {
         }
         let original = project.clone();
         let result = update(&mut project)?;
+        crate::project_memory::guard_immutable_history(&original, &project)?;
         initialize_harness(&mut project)?;
+        crate::project_memory::sync_sources(&original, &mut project)?;
+        crate::project_memory::reconcile_dependencies(&mut project)?;
+        crate::project_memory::advance_catalog_revision(&original, &mut project)?;
         if project == original {
             return Ok(result);
         }
         validate_update(&original, &project, event_type)?;
-        let revision = original["revision"].as_u64().unwrap_or(0) + 1;
-        let cursor = original["event_cursor"].as_u64().unwrap_or(0) + 1;
+        let revision = original["revision"]
+            .as_i64()
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or_else(|| V2Error::new("RESOURCE", "Project revision exhausted."))?;
+        let cursor = next_event_cursor(previous_cursor)?;
         project["revision"] = json!(revision);
         project["research_revision"] = json!(revision);
         project["event_cursor"] = json!(cursor);
         project["updated_at"] = json!(now());
-        let event = json!({"contract":CONTRACT,"schema_version":1,"event_id":new_id(),"project_id":project_id,"seq":cursor,"research_revision":revision,"type":event_type,"occurred_at":now(),"payload":result});
         sqlx::query("UPDATE v2_projects SET document=?,revision=?,cursor=? WHERE id=?")
             .bind(project.to_string())
-            .bind(i64::try_from(revision).unwrap_or(i64::MAX))
-            .bind(i64::try_from(cursor).unwrap_or(i64::MAX))
+            .bind(revision)
+            .bind(cursor)
             .bind(project_id)
             .execute(&mut *tx)
             .await?;
-        sqlx::query("INSERT INTO v2_events VALUES(?,?,?)")
-            .bind(project_id)
-            .bind(i64::try_from(cursor).unwrap_or(i64::MAX))
-            .bind(event.to_string())
-            .execute(&mut *tx)
-            .await?;
+        insert_event(
+            &mut tx,
+            project_id,
+            cursor,
+            revision,
+            event_type,
+            result.clone(),
+        )
+        .await?;
         tx.commit().await?;
         self.changes
             .send_modify(|sequence| *sequence = sequence.wrapping_add(1));
         Ok(result)
     }
 
+    /// Add a journal event without changing the project document or research revision.
+    pub async fn append_event(
+        &self,
+        project_id: &str,
+        event_type: &str,
+        payload: Value,
+    ) -> V2Result<Value> {
+        self.append_event_at_revision(project_id, event_type, payload, None)
+            .await
+    }
+
+    /// Reject stale metadata before advancing the cursor.
+    pub async fn append_event_at_revision(
+        &self,
+        project_id: &str,
+        event_type: &str,
+        payload: Value,
+        expected_revision: Option<u64>,
+    ) -> V2Result<Value> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let (cursor, revision): (i64, i64) =
+            sqlx::query_as("SELECT cursor,revision FROM v2_projects WHERE id=?")
+                .bind(project_id)
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or_else(|| V2Error::new("NOT_FOUND", "Research project not found."))?;
+        if expected_revision.is_some_and(|expected| Some(expected) != u64::try_from(revision).ok())
+        {
+            return Err(V2Error::new(
+                "REVISION_CONFLICT",
+                "Research event scope changed.",
+            ));
+        }
+        let cursor = next_event_cursor(cursor)?;
+        sqlx::query("UPDATE v2_projects SET cursor=? WHERE id=?")
+            .bind(cursor)
+            .bind(project_id)
+            .execute(&mut *tx)
+            .await?;
+        let event =
+            insert_event(&mut tx, project_id, cursor, revision, event_type, payload).await?;
+        tx.commit().await?;
+        self.changes
+            .send_modify(|sequence| *sequence = sequence.wrapping_add(1));
+        Ok(event)
+    }
+
     pub async fn events(&self, project_id: &str, after: u64) -> V2Result<Vec<Value>> {
-        self.read(project_id).await?;
+        self.check_event_project(project_id).await?;
         let rows: Vec<String> = sqlx::query_scalar(
             "SELECT document FROM v2_events WHERE project_id=? AND seq>? ORDER BY seq LIMIT 1000",
         )
@@ -341,6 +443,195 @@ impl V2Store {
         rows.iter()
             .map(|v| serde_json::from_str(v).map_err(Into::into))
             .collect()
+    }
+
+    async fn check_event_project(&self, project_id: &str) -> V2Result<()> {
+        sqlx::query_scalar::<_, i64>("SELECT 1 FROM v2_projects WHERE id=?")
+            .bind(project_id)
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or_else(|| V2Error::new("NOT_FOUND", "Research project not found."))?;
+        Ok(())
+    }
+
+    /// Return matching events in journal order. Continue with the last scanned sequence.
+    pub async fn events_by_type(
+        &self,
+        project_id: &str,
+        after: u64,
+        types: &[&str],
+        limit: usize,
+    ) -> V2Result<EventPage> {
+        self.filtered_events(project_id, after, types, None, limit)
+            .await
+    }
+
+    pub async fn invocation_trace_events(
+        &self,
+        project_id: &str,
+        invocation_id: &str,
+        after: u64,
+        limit: usize,
+    ) -> V2Result<EventPage> {
+        self.filtered_events(
+            project_id,
+            after,
+            &[
+                EVENT_REASONING_DELTA,
+                EVENT_REASONING_COMPLETED,
+                EVENT_TOOL_STARTED,
+                EVENT_TOOL_COMPLETED,
+                EVENT_ACTIVITY_DELTA,
+            ],
+            Some(invocation_id),
+            limit,
+        )
+        .await
+    }
+
+    async fn filtered_events(
+        &self,
+        project_id: &str,
+        after: u64,
+        types: &[&str],
+        invocation: Option<&str>,
+        limit: usize,
+    ) -> V2Result<EventPage> {
+        self.check_event_project(project_id).await?;
+        let after = i64::try_from(after).unwrap_or(i64::MAX);
+        let limit = limit.clamp(1, 1000);
+        let mut query =
+            QueryBuilder::<Sqlite>::new("SELECT seq,document FROM v2_events WHERE project_id=");
+        query
+            .push_bind(project_id)
+            .push(" AND seq>")
+            .push_bind(after);
+        if !types.is_empty() {
+            query.push(" AND json_extract(document,'$.type') IN (");
+            let mut separated = query.separated(",");
+            for kind in types {
+                separated.push_bind(*kind);
+            }
+            separated.push_unseparated(")");
+        }
+        if let Some(id) = invocation {
+            query
+                .push(" AND json_extract(document,'$.payload.invocation_id')=")
+                .push_bind(id);
+            query.push(" AND (json_extract(document,'$.type')<>'activity.delta' OR json_extract(document,'$.payload.source')='provider_public_summary')");
+        }
+        query
+            .push(" ORDER BY seq LIMIT ")
+            .push_bind(i64::try_from(limit + 1).unwrap_or(1001));
+        let rows: Vec<(i64, String)> = match query.build_query_as().fetch_all(&self.pool).await {
+            Ok(rows) => rows,
+            Err(error)
+                if error.as_database_error().is_some_and(|error| {
+                    error.message().contains("no such function: json_extract")
+                }) =>
+            {
+                return self
+                    .scan_events_by_type(project_id, after, types, invocation, limit)
+                    .await;
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let next_after =
+            (rows.len() > limit).then(|| u64::try_from(rows[limit - 1].0).unwrap_or_default());
+        let events = rows
+            .into_iter()
+            .take(limit)
+            .map(|(_, document)| serde_json::from_str(&document).map_err(Into::into))
+            .collect::<V2Result<Vec<_>>>()?;
+        Ok(EventPage {
+            events,
+            next_after,
+            scanned_truncated: false,
+        })
+    }
+
+    async fn scan_events_by_type(
+        &self,
+        project_id: &str,
+        after: i64,
+        types: &[&str],
+        invocation: Option<&str>,
+        limit: usize,
+    ) -> V2Result<EventPage> {
+        const SCAN_LIMIT: i64 = 20_000;
+        self.scan_events_by_type_within(project_id, after, types, invocation, limit, SCAN_LIMIT)
+            .await
+    }
+
+    /// The same bounded scan with an explicit budget, so the fallback taken when
+    /// SQLite lacks JSON1 can be exercised without a build that drops JSON1.
+    async fn scan_events_by_type_within(
+        &self,
+        project_id: &str,
+        mut after: i64,
+        types: &[&str],
+        invocation: Option<&str>,
+        limit: usize,
+        scan_limit: i64,
+    ) -> V2Result<EventPage> {
+        const BATCH_SIZE: i64 = 256;
+        let mut scanned = 0;
+        let mut events = Vec::new();
+        while scanned < scan_limit {
+            let batch_size = BATCH_SIZE.min(scan_limit - scanned);
+            let rows: Vec<(i64, String)> = sqlx::query_as(
+                "SELECT seq,document FROM v2_events WHERE project_id=? AND seq>? ORDER BY seq LIMIT ?",
+            )
+            .bind(project_id)
+            .bind(after)
+            .bind(batch_size)
+            .fetch_all(&self.pool)
+            .await?;
+            let last_batch = i64::try_from(rows.len()).is_ok_and(|size| size < batch_size);
+            for (seq, document) in rows {
+                let event: Value = serde_json::from_str(&document)?;
+                let matches_type = types.is_empty()
+                    || event["type"]
+                        .as_str()
+                        .is_some_and(|kind| types.contains(&kind));
+                let matches_call = invocation.is_none_or(|id| {
+                    event["payload"]["invocation_id"] == id
+                        && (event["type"] != EVENT_ACTIVITY_DELTA
+                            || event["payload"]["source"] == SOURCE_PROVIDER_PUBLIC_SUMMARY)
+                });
+                if matches_type && matches_call {
+                    if events.len() == limit {
+                        return Ok(EventPage {
+                            events,
+                            next_after: u64::try_from(after).ok(),
+                            scanned_truncated: false,
+                        });
+                    }
+                    events.push(event);
+                }
+                scanned += 1;
+                after = seq;
+            }
+            if last_batch {
+                return Ok(EventPage {
+                    events,
+                    next_after: None,
+                    scanned_truncated: false,
+                });
+            }
+        }
+        let remaining: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM v2_events WHERE project_id=? AND seq>?)",
+        )
+        .bind(project_id)
+        .bind(after)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(EventPage {
+            events,
+            next_after: remaining.then(|| u64::try_from(after).unwrap_or_default()),
+            scanned_truncated: remaining,
+        })
     }
 
     pub async fn put_artifact(
@@ -586,6 +877,55 @@ impl V2Store {
             .ok_or_else(|| V2Error::new("NOT_FOUND", "Candidate not found."))?;
         self.read_artifact(project_id, text(&candidate, "proof_artifact_id"))
             .await?;
+        // The pure state gate cannot inspect files. Independently verify each exact frozen
+        // original here; the transaction below rechecks the memory/version and review binding.
+        for id in candidate["memory_reuse_ids"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            let reuse = array(&snapshot, "memory_reuses")
+                .into_iter()
+                .find(|r| r["reuse_id"] == *id)
+                .ok_or_else(|| V2Error::new("MEMORY_REUSE_MISSING", "Reuse record unavailable."))?;
+            for basis in array(&reuse, "current_basis") {
+                for reference in array(&basis, "artifact_refs") {
+                    let (actual, _) = self
+                        .read_artifact(project_id, text(&reference, "id"))
+                        .await?;
+                    if actual["sha256"] != reference["sha256"] {
+                        return Err(V2Error::new(
+                            "MEMORY_CONDITION_BASIS_STALE",
+                            "Current basis artifact binding changed.",
+                        ));
+                    }
+                }
+            }
+            let reference: research_domain::project_memory::MemoryRef =
+                serde_json::from_value(reuse["reference"].clone())?;
+            let history = crate::project_memory::history_snapshot(&snapshot, &reference.memory_id)?;
+            let version = history
+                .iter()
+                .find(|v| v.revision == reference.revision)
+                .ok_or_else(|| {
+                    V2Error::new("MEMORY_NOT_FOUND", "Exact memory version unavailable.")
+                })?;
+            let Some(research_domain::project_memory::BodyRef::Artifact { artifact, .. }) =
+                &version.body_ref
+            else {
+                return Err(V2Error::new(
+                    "MEMORY_BODY_UNAVAILABLE",
+                    "Reuse requires a frozen original.",
+                ));
+            };
+            let (actual, _) = self.read_artifact(project_id, &artifact.id).await?;
+            if actual["sha256"] != artifact.sha256 {
+                return Err(V2Error::new(
+                    "MEMORY_BODY_HASH_MISMATCH",
+                    "Frozen body binding changed.",
+                ));
+            }
+        }
         self.mutate(project_id,"fact.admitted",None,|p|{
             let candidate=array(p,"candidates").into_iter().find(|v|text(v,"id")==candidate_id).ok_or_else(||V2Error::new("NOT_FOUND","Candidate not found."))?;
             if candidate["problem_version"]!=p["problem_version"] { return Err(V2Error::new("STALE_PROBLEM_VERSION","Candidate belongs to an older question.")); }
@@ -609,12 +949,14 @@ impl V2Store {
             for dep in &dependencies {
                 if !dep.is_string() || !array(p,"facts").iter().any(|f|f["id"]==*dep && text(f,"validity")=="current" && f["problem_version"]==p["problem_version"]) { return Err(V2Error::new("DEPENDENCY_UNTRUSTED","A dependency is absent, challenged, revoked or belongs to an older problem.")); }
             }
+            crate::project_memory::validate_reuse_for_admission(p,&candidate)?;
             let artifact_id=text(&candidate,"proof_artifact_id");
             if let Some(fact)=p["facts"].as_array_mut().and_then(|items|items.iter_mut().find(|v|text(v,"candidate_id")==candidate_id && text(v,"validity")=="current")) {
                 fact["review_ids"]=json!(accepted.iter().map(|r|r["id"].clone()).collect::<Vec<_>>());return Ok(fact.clone());
             }
             let proof=array(p,"artifacts").into_iter().find(|v|text(v,"id")==artifact_id).ok_or_else(||V2Error::new("INVALID_CANDIDATE","Proof artifact is not registered."))?;
-            let fact=json!({"id":new_id(),"candidate_id":candidate_id,"run_id":run["id"],"claim":candidate["claim"],"proof_artifact_id":artifact_id,"proof_sha256":proof["sha256"],"snapshot_hash":candidate["snapshot_hash"],"problem_version":p["problem_version"],"assurance":"model_reviewed","validity":"current","revision":1,"review_ids":accepted.iter().map(|r|r["id"].clone()).collect::<Vec<_>>(),"dependency_ids":dependencies,"created_at":now()});
+            let memory_refs:Vec<Value>=candidate["memory_reuse_ids"].as_array().into_iter().flatten().filter_map(|id|array(p,"memory_reuses").into_iter().find(|r|r["reuse_id"]==*id).map(|r|r["reference"].clone())).collect();
+            let fact=json!({"memory_reuse_ids":candidate["memory_reuse_ids"],"memory_dependency_refs":memory_refs,"id":new_id(),"candidate_id":candidate_id,"run_id":run["id"],"claim":candidate["claim"],"proof_artifact_id":artifact_id,"proof_sha256":proof["sha256"],"snapshot_hash":candidate["snapshot_hash"],"problem_version":p["problem_version"],"assurance":"model_reviewed","validity":"current","revision":1,"review_ids":accepted.iter().map(|r|r["id"].clone()).collect::<Vec<_>>(),"dependency_ids":dependencies,"created_at":now()});
             p["facts"].as_array_mut().ok_or_else(||V2Error::new("STATE_CORRUPTED","facts"))?.push(fact.clone());
             if let Some(c)=p["candidates"].as_array_mut().and_then(|items|items.iter_mut().find(|v|text(v,"id")==candidate_id)) { c["status"]=json!("accepted"); }
             p["admissions"].as_array_mut().ok_or_else(||V2Error::new("STATE_CORRUPTED","admissions"))?.push(json!({"id":new_id(),"candidate_id":candidate_id,"fact_id":fact["id"],"all_effective_review_ids":reviews.iter().map(|r|r["id"].clone()).collect::<Vec<_>>(),"created_at":now()}));
@@ -724,6 +1066,7 @@ async fn safe_directory(root: &Path, path: &Path) -> V2Result<PathBuf> {
 }
 
 fn validate_update(before: &Value, after: &Value, event_type: &str) -> V2Result<()> {
+    crate::project_memory::validate_update(before, after)?;
     let saved = after["invocation_records"]
         .as_array()
         .map_or(&[][..], Vec::as_slice);
@@ -839,6 +1182,146 @@ fn validate_update(before: &Value, after: &Value, event_type: &str) -> V2Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn filtered_scan_continues_by_scan_position_through_empty_pages() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = V2Store::connect(&temp.path().join("s.sqlite"), &temp.path().join("data"))
+            .await
+            .unwrap();
+        let project = store
+            .create_project(json!({"problem":"scan position"}), "scan")
+            .await
+            .unwrap();
+        let pid = project["id"].as_str().unwrap();
+        for _ in 0..6 {
+            store
+                .append_event(pid, "run.status", json!({}))
+                .await
+                .unwrap();
+        }
+        for _ in 0..2 {
+            store
+                .append_event(pid, "reasoning.delta", json!({}))
+                .await
+                .unwrap();
+        }
+        let kinds = ["reasoning.delta"];
+        let first = store
+            .scan_events_by_type_within(pid, 0, &kinds, None, 10, 4)
+            .await
+            .unwrap();
+        assert!(
+            first.events.is_empty(),
+            "the first scan window holds no match"
+        );
+        assert_eq!(first.next_after, Some(4));
+        assert!(first.scanned_truncated);
+        let mut collected = Vec::new();
+        let mut after = first.next_after.unwrap();
+        let mut pages = 1;
+        loop {
+            let page = store
+                .scan_events_by_type_within(pid, i64::try_from(after).unwrap(), &kinds, None, 10, 4)
+                .await
+                .unwrap();
+            pages += 1;
+            assert!(pages <= 8, "the scan must terminate");
+            collected.extend(
+                page.events
+                    .iter()
+                    .map(|event| event["seq"].as_u64().unwrap()),
+            );
+            if let Some(next) = page.next_after {
+                assert!(next > after, "the scan position must advance");
+                after = next;
+            } else {
+                assert!(!page.scanned_truncated);
+                break;
+            }
+        }
+        assert_eq!(collected, vec![8, 9], "no match is skipped or repeated");
+    }
+
+    #[tokio::test]
+    async fn filtered_scan_resumes_after_the_last_scanned_row_not_the_last_match() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = V2Store::connect(&temp.path().join("s.sqlite"), &temp.path().join("data"))
+            .await
+            .unwrap();
+        let project = store
+            .create_project(json!({"problem":"resume position"}), "resume")
+            .await
+            .unwrap();
+        let pid = project["id"].as_str().unwrap();
+        for kind in [
+            "run.status",
+            "run.status",
+            "run.status",
+            "reasoning.delta",
+            "run.status",
+            "run.status",
+            "reasoning.delta",
+        ] {
+            store.append_event(pid, kind, json!({})).await.unwrap();
+        }
+        let kinds = ["reasoning.delta"];
+        let first = store
+            .scan_events_by_type_within(pid, 0, &kinds, None, 1, 100)
+            .await
+            .unwrap();
+        assert_eq!(first.events.len(), 1);
+        assert_eq!(first.events[0]["seq"], 5);
+        assert_eq!(
+            first.next_after,
+            Some(7),
+            "resume from the last scanned row"
+        );
+        assert!(!first.scanned_truncated);
+        let second = store
+            .scan_events_by_type_within(
+                pid,
+                i64::try_from(first.next_after.unwrap()).unwrap(),
+                &kinds,
+                None,
+                1,
+                100,
+            )
+            .await
+            .unwrap();
+        assert_eq!(second.events.len(), 1);
+        assert_eq!(second.events[0]["seq"], 8);
+        assert_eq!(second.next_after, None);
+    }
+
+    #[tokio::test]
+    async fn json_filtered_page_without_matches_ends_without_a_scan_position() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = V2Store::connect(&temp.path().join("s.sqlite"), &temp.path().join("data"))
+            .await
+            .unwrap();
+        let project = store
+            .create_project(json!({"problem":"empty page"}), "empty")
+            .await
+            .unwrap();
+        let pid = project["id"].as_str().unwrap();
+        for _ in 0..3 {
+            store
+                .append_event(pid, "run.status", json!({}))
+                .await
+                .unwrap();
+        }
+        let page = store
+            .events_by_type(pid, 0, &["reasoning.delta"], 10)
+            .await
+            .unwrap();
+        assert!(
+            page.events.is_empty(),
+            "the SQL filter needs no scan position"
+        );
+        assert_eq!(page.next_after, None);
+        assert!(!page.scanned_truncated);
+    }
 
     #[tokio::test]
     async fn harness_scheduler_subscribe_race() {
